@@ -154,6 +154,27 @@
     TIKU_BOARD_CAMERA_RESET_ASSERT(); \
 } while (0)
 
+/* External PSRAM: AP Memory APS256XX, 32 MB, x16 DDR on XSPIM port 1 (XSPI1),
+ * memory-mapped at 0x90000000 by tiku_hspi_arch.  Pins per ST's DK BSP: NCS1
+ * PO0, DQS0 PO2, DQS1 PO3, CLK PO4, D0..D15 PP0..PP15, all AF9 (XSPIM_P1).
+ * PO1 (LED1) is not a PSRAM pin but shares the VDDIO2 pad bank the driver
+ * declares valid.
+ *
+ * TIKU_BOARD_HSPI_TIER 1 attaches everything past the frame slot as the
+ * TIKU_MEM_PSRAM tier at boot.  It takes effect only with
+ * TIKU_DRV_HSPI_ENABLE=1 (the default on this board) and is ignored without
+ * the driver; EXTRA_CFLAGS=-DTIKU_BOARD_HSPI_TIER=0 turns it off. */
+#ifndef TIKU_BOARD_HSPI_TIER
+#define TIKU_BOARD_HSPI_TIER        1
+#endif
+#define TIKU_BOARD_HSPI_CTRL_PORT   STM32N6_GPIO_PORT_O
+#define TIKU_BOARD_HSPI_NCS_PIN     0U
+#define TIKU_BOARD_HSPI_DQS0_PIN    2U
+#define TIKU_BOARD_HSPI_DQS1_PIN    3U
+#define TIKU_BOARD_HSPI_CLK_PIN     4U
+#define TIKU_BOARD_HSPI_DATA_PORT   STM32N6_GPIO_PORT_P   /* IO n on pin n, n = 0..15 */
+#define TIKU_BOARD_HSPI_AF          STM32N6_XSPIM_P1_AF
+
 /* Backscatter, ADC, one-wire and SPI have no arch backend on this port yet. */
 #define TIKU_BOARD_BSCAT_PORT       0U
 #define TIKU_BOARD_BSCAT_PIN        0U

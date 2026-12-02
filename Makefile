@@ -203,7 +203,9 @@ BOARD_CAPS_fr6989_launchpad    := LCD
 BOARD_CAPS_nrf54l15_dk         :=
 BOARD_CAPS_nrf54lm20_dk        :=
 BOARD_CAPS_nucleo_n657x0q      :=
-BOARD_CAPS_stm32n6570_dk       :=
+# STM32N6570-DK: HSPI is the APS256XX hex-SPI PSRAM (32 MB) on XSPI1, XSPIM
+# port 1, which TIKU_DRV_HSPI_ENABLE requires.  The Nucleo has no such part.
+BOARD_CAPS_stm32n6570_dk       := HSPI
 # EK-RA8P1: USBHS is the USB high-speed connector (J7), which
 # TIKU_DRV_USBHS_ENABLE requires.  The board's other parts (Ethernet PHY, OSPI
 # NOR, microSD slot, camera and display connectors) are not declared as caps,
@@ -334,6 +336,9 @@ endif
 ifneq ($(call board_has,NOR),)
 TIKU_DRV_NOR_ENABLE ?= 1
 endif
+ifneq ($(call board_has,HSPI),)
+TIKU_DRV_HSPI_ENABLE ?= 1
+endif
 endif
 
 # ---------------------------------------------------------------------------
@@ -454,6 +459,17 @@ $(error TIKU_DRV_PSRAM_ENABLE=1 requires a board with PSRAM fitted \
 Apollo510 EVBs, reached over MSPI0; without it the tier has no backing store. \
 Build with BOARD=apollo510_evb or BOARD=apollo510b_evb, or drop \
 TIKU_DRV_PSRAM_ENABLE.)
+endif
+endif
+
+# The STM32N6 hex-SPI PSRAM has its own flag: TIKU_DRV_PSRAM_ENABLE selects the
+# Apollo510 driver and the shell code written against it.
+ifeq ($(TIKU_DRV_HSPI_ENABLE),1)
+ifeq ($(call board_has,HSPI),)
+$(error TIKU_DRV_HSPI_ENABLE=1 requires a board with the XSPI1 hex-SPI PSRAM \
+(currently BOARD=$(BOARD), MCU=$(MCU)). Only the STM32N6570-DK carries it \
+(APS256XX, 32 MB, XSPIM port 1); the NUCLEO-N657X0-Q does not. Build with \
+BOARD=stm32n6570_dk, or drop TIKU_DRV_HSPI_ENABLE.)
 endif
 endif
 
@@ -2038,6 +2054,11 @@ SRCS += arch/stm32n6/tiku_ltdc_arch.c
 SRCS += arch/stm32n6/tiku_pwm_arch.c
 SRCS += arch/stm32n6/tiku_xspi_arch.c
 SRCS += arch/stm32n6/tiku_ospi_arch.c
+# XSPI1 hex-SPI PSRAM, STM32N6570-DK only (the HSPI cap gate above).
+ifeq ($(TIKU_DRV_HSPI_ENABLE),1)
+SRCS   += arch/stm32n6/tiku_hspi_arch.c
+CFLAGS += -DTIKU_DRV_HSPI_ENABLE=1
+endif
 SRCS += arch/stm32n6/tiku_sram_arch.c
 ifeq ($(TIKU_NPU_ENABLE),1)
 SRCS += arch/stm32n6/tiku_npu_mem.c

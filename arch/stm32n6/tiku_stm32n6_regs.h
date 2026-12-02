@@ -199,6 +199,7 @@
 #define STM32N6_GPIO_PORT_H         7U
 #define STM32N6_GPIO_PORT_N         13U
 #define STM32N6_GPIO_PORT_O         14U
+#define STM32N6_GPIO_PORT_P         15U
 #define STM32N6_GPIO_PORT_Q         16U
 
 #define STM32N6_GPIO_MODER(p)       (STM32N6_GPIO_BASE(p) + 0x00U)
@@ -1140,6 +1141,10 @@
 #define STM32N6_XSPIM_CR_MUXEN      (1UL << 0)
 #define STM32N6_XSPIM_CR_MODE       (1UL << 1)
 #define STM32N6_XSPIM_CR_CSSEL_OVR_EN (1UL << 4)
+/* Chip-select override for each port: O1 is port 1 (XSPI1, the DK's PSRAM),
+ * O2 is port 2 (XSPI2, the NOR).  A driver changes only its own port's bit. */
+#define STM32N6_XSPIM_CR_CSSEL_OVR_O1 (1UL << 5)
+#define STM32N6_XSPIM_CR_CSSEL_OVR_O2 (1UL << 6)
 #define STM32N6_XSPIM_CR_REQ2ACK_POS 16U
 
 #define STM32N6_XSPI2_BASE          0x4802A000UL
@@ -1229,6 +1234,54 @@
  * delay option as deprecated and does not use it on STM32N6xx devices. */
 #define STM32N6_XSPI_TCR_DHQC       (1UL << 28)
 #define STM32N6_XSPI_TCR_SSHIFT     (1UL << 30)
+
+/* XSPI1 drives the STM32N6570-DK's APS256XX PSRAM (32 MB, x16 DDR) on XSPIM
+ * port 1: NCS1 PO0, DQS0 PO2, DQS1 PO3, CLK PO4, D0..D15 PP0..PP15, all AF9.
+ * The window is at 0x90000000 (tiku_hspi_arch.h).  The registers sit at the
+ * same offsets as XSPI2's; the STM32N6_XSPI_* names above stay bound to XSPI2
+ * and their field macros serve both controllers. */
+#define STM32N6_RCC_AHB4ENR_GPIOO   (1UL << 14)
+#define STM32N6_RCC_AHB4ENR_GPIOP   (1UL << 15)
+#define STM32N6_RCC_AHB5ENR_XSPI1   (1UL << 5)
+#define STM32N6_RCC_AHB5RSTSR_XSPI1 (1UL << 5)
+#define STM32N6_RCC_AHB5RSTCR_XSPI1 (1UL << 5)
+#define STM32N6_CCIPR6_XSPI1SEL_MSK (3UL << 0)
+#define STM32N6_CCIPR6_XSPI1SEL_IC3 (2UL << 0)      /* same encoding as XSPI2SEL */
+
+#define STM32N6_XSPIM_P1_AF         9U
+
+/* Port 1's pads are in the VDDIO2 bank, which comes up undeclared like VDDIO3;
+ * the rail is 1.8 V on the DK, the range ST's BSP selects. */
+#define STM32N6_PWR_SVMCR3_VDDIO2VMEN (1UL << 0)
+#define STM32N6_PWR_SVMCR3_VDDIO2SV (1UL << 8)
+#define STM32N6_PWR_SVMCR3_VDDIO2RDY (1UL << 16)
+#define STM32N6_PWR_SVMCR3_VDDIO2VRSEL (1UL << 25)
+
+#define STM32N6_XSPI1_BASE          0x48025000UL
+#define STM32N6_XSPI1_CR            (STM32N6_XSPI1_BASE + 0x000U)
+#define STM32N6_XSPI1_DCR1          (STM32N6_XSPI1_BASE + 0x008U)
+#define STM32N6_XSPI1_DCR2          (STM32N6_XSPI1_BASE + 0x00CU)
+#define STM32N6_XSPI1_DCR3          (STM32N6_XSPI1_BASE + 0x010U)
+#define STM32N6_XSPI1_DCR4          (STM32N6_XSPI1_BASE + 0x014U)
+#define STM32N6_XSPI1_SR            (STM32N6_XSPI1_BASE + 0x020U)
+#define STM32N6_XSPI1_FCR           (STM32N6_XSPI1_BASE + 0x024U)
+#define STM32N6_XSPI1_DLR           (STM32N6_XSPI1_BASE + 0x040U)
+#define STM32N6_XSPI1_AR            (STM32N6_XSPI1_BASE + 0x048U)
+#define STM32N6_XSPI1_DR            (STM32N6_XSPI1_BASE + 0x050U)
+#define STM32N6_XSPI1_CCR           (STM32N6_XSPI1_BASE + 0x100U)
+#define STM32N6_XSPI1_TCR           (STM32N6_XSPI1_BASE + 0x108U)
+#define STM32N6_XSPI1_IR            (STM32N6_XSPI1_BASE + 0x110U)
+#define STM32N6_XSPI1_WCCR          (STM32N6_XSPI1_BASE + 0x180U)
+#define STM32N6_XSPI1_WTCR          (STM32N6_XSPI1_BASE + 0x188U)
+#define STM32N6_XSPI1_WIR           (STM32N6_XSPI1_BASE + 0x190U)
+
+/* AP Memory 16-bit mode (HAL_XSPI_MEMTYPE_APMEM_16BITS).  DCR3.CSBOUND splits
+ * bursts at 2^CSBOUND bytes and DCR4.REFRESH forces chip select high after
+ * that many cycles; the PSRAM needs both to respect its maximum CS-low time. */
+#define STM32N6_XSPI_DCR1_MTYP_APMEM16 (6UL << STM32N6_XSPI_DCR1_MTYP_POS)
+#define STM32N6_XSPI_DCR3_CSBOUND_POS 16U
+#define STM32N6_XSPI_DCR3_CSBOUND_MSK (0x1FUL << STM32N6_XSPI_DCR3_CSBOUND_POS)
+#define STM32N6_XSPI_DCR4_REFRESH_POS 0U
 
 /* True random number generator, on its own AHB3 clock gate. */
 #define STM32N6_RCC_AHB3ENR         (STM32N6_RCC_BASE + 0x258U)

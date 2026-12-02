@@ -220,8 +220,13 @@ tiku_xspi_err_t tiku_xspi_init(void) {
 
     /* The I/O manager routes the controller to port 2, where the flash sits.
      * MUXEN and MODE both stay clear: they describe XSPI1 sharing or owning
-     * port 2, and XSPI1 is untouched here. */
-    TIKU_REG32(STM32N6_XSPIM_CR) = STM32N6_XSPIM_CR_CSSEL_OVR_EN;
+     * port 2, and XSPI1 is untouched here.  Read-modify-write, so port 1's
+     * chip-select override and REQ2ACK_TIME (XSPI1's) survive. */
+    uint32_t xspim = TIKU_REG32(STM32N6_XSPIM_CR);
+    xspim &= ~(STM32N6_XSPIM_CR_MUXEN | STM32N6_XSPIM_CR_MODE |
+               STM32N6_XSPIM_CR_CSSEL_OVR_O2);
+    xspim |= STM32N6_XSPIM_CR_CSSEL_OVR_EN;
+    TIKU_REG32(STM32N6_XSPIM_CR) = xspim;
 
     TIKU_REG32(STM32N6_XSPI_CR) = 0UL;              /* configure disabled */
     /* DEVSIZE is log2 of the byte count minus one: 64 MB is 2^26, so 25. */

@@ -1,0 +1,210 @@
+/*
+ * Tiku Operating System v0.06
+ * Simple. Ubiquitous. Intelligence, Everywhere.
+ * http://tiku-os.org
+ *
+ * Authors: Jeremy Goh
+ *
+ * tiku_hspi_arch.h - STM32N6570-DK external PSRAM over XSPI1 (hexadeca-SPI).
+ *
+ * The DK carries an AP Memory APS256XX, 32 MB, x16 DDR, on port 1 of the XSPI
+ * I/O manager.  XSPI1 maps it at 0x90000000 for both reads and writes; the
+ * NUCLEO-N657X0-Q has no such part, and this driver refuses to build there.
+ *
+ * It follows the XSPI2 NOR driver's conventions (tiku_ospi_arch.h): a fixed
+ * layout of byte offsets into the device below, a window opened at boot, and
+ * consumers that form pointers as TIKU_HSPI_MMAP_BASE + a slot address after
+ * tiku_hspi_ready() and tiku_hspi_mmap_enable().  The linker script knows
+ * nothing about the PSRAM.
+ *
+ * Unlike the NOR, the window stays up: the LTDC and DCMIPP stream through it,
+ * and a window taken down stalls them on the bus.  Only the mode-register
+ * calls run indirect, and they reopen the window before they return.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#ifndef TIKU_STM32N6_HSPI_ARCH_H_
+#define TIKU_STM32N6_HSPI_ARCH_H_
+
+#if !defined(TIKU_BOARD_STM32N6570_DK)
+#error "tiku_hspi_arch: the XSPI1 PSRAM is fitted on the STM32N6570-DK only"
+#endif
+#if !(TIKU_DRV_HSPI_ENABLE + 0)
+#error "tiku_hspi_arch: build with TIKU_DRV_HSPI_ENABLE=1 (the DK's default)"
+#endif
+
+#include <stdint.h>
+
+/** @brief Result of a PSRAM operation. */
+typedef enum {
+    TIKU_HSPI_OK = 0,       /**< success                                   */
+    TIKU_HSPI_ERR_ARG,      /**< bad argument or range                     */
+    TIKU_HSPI_ERR_TIMEOUT,  /**< a wait timed out or a transfer failed     */
+    TIKU_HSPI_ERR_ID,       /**< the device answered with a wrong identity */
+    TIKU_HSPI_ERR_STATE,    /**< called before a successful init           */
+} tiku_hspi_err_t;
+
+/** @brief Identity read from the device's mode registers. */
+typedef struct {
+    uint8_t vendor;     /**< MR1 vendor ID, TIKU_HSPI_VENDOR_APMEMORY expected */
+    uint8_t density;    /**< MR2 density and generation                        */
+} tiku_hspi_id_t;
+
+/* APS256XX: 256 Mbit = 32 MB, x16 DDR.  The vendor code is AP Memory's; to be
+ * confirmed against the part at H1. */
+#define TIKU_HSPI_SIZE_BYTES        0x02000000UL
+#define TIKU_HSPI_VENDOR_APMEMORY   0x0DU
+
+/** @brief Interface clock: IC3, shared with XSPI2, at 50 MHz. */
+#define TIKU_HSPI_CLOCK_HZ          50000000UL
+
+/** @brief Base of the memory-mapped window, reads and writes alike. */
+#define TIKU_HSPI_MMAP_BASE         0x90000000UL
+
+/* PSRAM layout of the 32 MB device:
+ *
+ *   0x0000000  frame slot   4 MB  fixed DMA buffers: LTDC layers, DCMIPP targets
+ *   0x0400000  tier        28 MB  TIKU_MEM_PSRAM, attached at boot
+ *
+ * Growing the frame slot is this one constant; the tier takes the rest.  The
+ * slot is used only through TIKU_HSPI_MMAP_BASE + TIKU_HSPI_FRAME_ADDR, and
+ * each user asserts its buffers fit in TIKU_HSPI_FRAME_BYTES. */
+#define TIKU_HSPI_FRAME_ADDR        0x0000000UL
+#define TIKU_HSPI_FRAME_BYTES       (4UL * 1024UL * 1024UL)
+#define TIKU_HSPI_TIER_ADDR         (TIKU_HSPI_FRAME_ADDR + TIKU_HSPI_FRAME_BYTES)
+#define TIKU_HSPI_TIER_BYTES        (TIKU_HSPI_SIZE_BYTES - TIKU_HSPI_TIER_ADDR)
+
+_Static_assert((TIKU_HSPI_FRAME_ADDR % 4096UL) == 0U,
+               "hspi frame slot must be 4 KB aligned");
+_Static_assert((TIKU_HSPI_TIER_ADDR % 4096UL) == 0U,
+               "hspi tier must be 4 KB aligned");
+_Static_assert(TIKU_HSPI_TIER_ADDR < TIKU_HSPI_SIZE_BYTES,
+               "hspi frame slot leaves no room for the tier");
+
+/**
+ * @brief Bring up XSPI1, its pins and the VDDIO2 pads, program the device's
+ *        mode registers, check the identity, then open the window.
+ *
+ * Never writes or resets the XSPI I/O manager: XSPI2 is already serving the
+ * NOR through it when this runs.
+ *
+ * @return TIKU_HSPI_OK, or TIKU_HSPI_ERR_TIMEOUT or TIKU_HSPI_ERR_ID with the
+ *         driver left unusable
+ */
+tiku_hspi_err_t tiku_hspi_init(void);
+
+/**
+ * @brief Read the identity from MR1 and MR2.
+ *
+ * @param out  Receives the identity
+ * @return TIKU_HSPI_OK, TIKU_HSPI_ERR_ARG for NULL @p out,
+ *         TIKU_HSPI_ERR_STATE before init, or TIKU_HSPI_ERR_TIMEOUT
+ * @note Runs indirect and reopens the window: bring-up only, never while a
+ *       DMA master reads or writes the PSRAM.
+ */
+tiku_hspi_err_t tiku_hspi_read_id(tiku_hspi_id_t *out);
+
+/**
+ * @brief Read one mode register.
+ *
+ * @param mr   Mode register number
+ * @param out  Receives the value
+ * @return TIKU_HSPI_OK, or an error
+ * @note Same restriction as tiku_hspi_read_id().
+ */
+tiku_hspi_err_t tiku_hspi_reg_read(uint8_t mr, uint8_t *out);
+
+/**
+ * @brief Write one mode register.
+ *
+ * @param mr   Mode register number
+ * @param val  Value
+ * @return TIKU_HSPI_OK, or an error
+ * @note Same restriction as tiku_hspi_read_id().
+ */
+tiku_hspi_err_t tiku_hspi_reg_write(uint8_t mr, uint8_t val);
+
+/**
+ * @brief Copy out of the PSRAM through the window.
+ *
+ * Invalidates the D-cache over the range first, so data a DMA master wrote is
+ * seen.
+ *
+ * @param addr  Byte offset into the device
+ * @param buf   Destination
+ * @param len   Byte count
+ * @return TIKU_HSPI_OK, TIKU_HSPI_ERR_ARG, or TIKU_HSPI_ERR_STATE
+ */
+tiku_hspi_err_t tiku_hspi_read(uint32_t addr, void *buf, uint32_t len);
+
+/**
+ * @brief Copy into the PSRAM through the window.
+ *
+ * Cleans the D-cache over the range afterwards, so a DMA master sees the data.
+ *
+ * @param addr  Byte offset into the device
+ * @param buf   Source
+ * @param len   Byte count
+ * @return TIKU_HSPI_OK, TIKU_HSPI_ERR_ARG, or TIKU_HSPI_ERR_STATE
+ */
+tiku_hspi_err_t tiku_hspi_write(uint32_t addr, const void *buf, uint32_t len);
+
+/**
+ * @brief Open the read/write window at TIKU_HSPI_MMAP_BASE.
+ *
+ * Idempotent: an open window returns TIKU_HSPI_OK at once.
+ *
+ * @return TIKU_HSPI_OK, TIKU_HSPI_ERR_STATE before init, or
+ *         TIKU_HSPI_ERR_TIMEOUT
+ */
+tiku_hspi_err_t tiku_hspi_mmap_enable(void);
+
+/**
+ * @brief Take the window down.
+ *
+ * @return TIKU_HSPI_OK
+ * @note Stop every DMA master using the PSRAM first (LTDC layers, DCMIPP
+ *       pipes): their accesses stall while the window is down.
+ */
+tiku_hspi_err_t tiku_hspi_mmap_disable(void);
+
+/**
+ * @brief Boot entry: init, then attach the tier region as TIKU_MEM_PSRAM.
+ *
+ * Non-fatal for the boot: on failure the tier stays detached and
+ * tiku_hspi_boot_status() reports why.
+ *
+ * @return TIKU_HSPI_OK, or the first error
+ */
+tiku_hspi_err_t tiku_hspi_attach(void);
+
+/**
+ * @brief Report the result of the boot-time attach.
+ *
+ * @return TIKU_HSPI_OK, or the error tiku_hspi_attach() returned
+ */
+tiku_hspi_err_t tiku_hspi_boot_status(void);
+
+/**
+ * @brief Report the clock the PSRAM is being driven at.
+ *
+ * @return Interface clock in Hz, or 0 before a successful init
+ */
+unsigned long tiku_hspi_clock_hz(void);
+
+/**
+ * @brief Report whether init has succeeded this boot.
+ *
+ * @return 1 when the driver is usable
+ */
+int tiku_hspi_ready(void);
+
+/**
+ * @brief Count of transfer errors the controller has latched.
+ *
+ * @return Error count since boot
+ */
+uint32_t tiku_hspi_errors(void);
+
+#endif /* TIKU_STM32N6_HSPI_ARCH_H_ */

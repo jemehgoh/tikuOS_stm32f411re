@@ -748,7 +748,16 @@ static tiku_ospi_err_t ospi_enable_pads(void) {
                                    STM32N6_XSPI2_AF);
     }
 
-    TIKU_REG32(STM32N6_XSPIM_CR) = STM32N6_XSPIM_CR_CSSEL_OVR_EN;
+    /* Direct routing (MUXEN and MODE clear), port 2's chip-select override
+     * cleared, override enabled.  Read-modify-write: port 1's bit and
+     * REQ2ACK_TIME belong to XSPI1 (the DK's PSRAM) and are left alone.  The
+     * reset above has already returned XSPIM to its reset state, so a NOR
+     * re-init after XSPI1 is configured still drops port 1's setup. */
+    uint32_t xspim = TIKU_REG32(STM32N6_XSPIM_CR);
+    xspim &= ~(STM32N6_XSPIM_CR_MUXEN | STM32N6_XSPIM_CR_MODE |
+               STM32N6_XSPIM_CR_CSSEL_OVR_O2);
+    xspim |= STM32N6_XSPIM_CR_CSSEL_OVR_EN;
+    TIKU_REG32(STM32N6_XSPIM_CR) = xspim;
     return TIKU_OSPI_OK;
 }
 
