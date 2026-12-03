@@ -47,14 +47,16 @@ typedef enum {
 
 /** @brief Identity read from the device's mode registers. */
 typedef struct {
-    uint8_t vendor;     /**< MR1 vendor ID, TIKU_HSPI_VENDOR_APMEMORY expected */
-    uint8_t density;    /**< MR2 density and generation                        */
+    uint8_t vendor;     /**< MR1[4:0], TIKU_HSPI_VENDOR_APMEMORY expected */
+    uint8_t density;    /**< MR2[2:0], TIKU_HSPI_DENSITY_256M expected    */
+    uint8_t generation; /**< MR2[4:3], device generation minus one        */
 } tiku_hspi_id_t;
 
-/* APS256XX: 256 Mbit = 32 MB, x16 DDR.  The vendor code is AP Memory's; to be
- * confirmed against the part at H1. */
+/* APS256XX: 256 Mbit = 32 MB, x16 DDR.  Vendor and density codes per ST's
+ * aps256xx.h (APS256XX_MR1_VENDOR_ID_APM, APS256XX_MR2_DENSITY_256_MB). */
 #define TIKU_HSPI_SIZE_BYTES        0x02000000UL
 #define TIKU_HSPI_VENDOR_APMEMORY   0x0DU
+#define TIKU_HSPI_DENSITY_256M      0x07U
 
 /** @brief Interface clock: IC3, shared with XSPI2, at 50 MHz. */
 #define TIKU_HSPI_CLOCK_HZ          50000000UL
@@ -86,11 +88,14 @@ _Static_assert(TIKU_HSPI_TIER_ADDR < TIKU_HSPI_SIZE_BYTES,
  * @brief Bring up XSPI1, its pins and the VDDIO2 pads, program the device's
  *        mode registers, check the identity, then open the window.
  *
- * Never writes or resets the XSPI I/O manager: XSPI2 is already serving the
- * NOR through it when this runs.
+ * Never writes or resets the XSPI I/O manager, nor reprograms IC3: XSPI2 is
+ * already serving the NOR through both when this runs, and the NOR driver
+ * must have set them up first.  Idempotent: once ready, returns
+ * TIKU_HSPI_OK without touching the hardware.
  *
- * @return TIKU_HSPI_OK, or TIKU_HSPI_ERR_TIMEOUT or TIKU_HSPI_ERR_ID with the
- *         driver left unusable
+ * @return TIKU_HSPI_OK; TIKU_HSPI_ERR_STATE when IC3 or the I/O manager is not
+ *         as the NOR driver leaves them; TIKU_HSPI_ERR_TIMEOUT or
+ *         TIKU_HSPI_ERR_ID with the driver left unusable
  */
 tiku_hspi_err_t tiku_hspi_init(void);
 
@@ -108,9 +113,10 @@ tiku_hspi_err_t tiku_hspi_read_id(tiku_hspi_id_t *out);
 /**
  * @brief Read one mode register.
  *
- * @param mr   Mode register number
+ * @param mr   Mode register number: 0, 1, 2, 3, 4 or 8
  * @param out  Receives the value
- * @return TIKU_HSPI_OK, or an error
+ * @return TIKU_HSPI_OK, TIKU_HSPI_ERR_ARG for another @p mr or NULL @p out,
+ *         TIKU_HSPI_ERR_STATE before init, or TIKU_HSPI_ERR_TIMEOUT
  * @note Same restriction as tiku_hspi_read_id().
  */
 tiku_hspi_err_t tiku_hspi_reg_read(uint8_t mr, uint8_t *out);
@@ -118,9 +124,13 @@ tiku_hspi_err_t tiku_hspi_reg_read(uint8_t mr, uint8_t *out);
 /**
  * @brief Write one mode register.
  *
- * @param mr   Mode register number
+ * MR1..MR3 are read-only.  MR6 is refused: it puts the part into half-sleep or
+ * deep power-down, which the live window cannot survive.
+ *
+ * @param mr   Mode register number: 0, 4 or 8
  * @param val  Value
- * @return TIKU_HSPI_OK, or an error
+ * @return TIKU_HSPI_OK, TIKU_HSPI_ERR_ARG for another @p mr,
+ *         TIKU_HSPI_ERR_STATE before init, or TIKU_HSPI_ERR_TIMEOUT
  * @note Same restriction as tiku_hspi_read_id().
  */
 tiku_hspi_err_t tiku_hspi_reg_write(uint8_t mr, uint8_t val);

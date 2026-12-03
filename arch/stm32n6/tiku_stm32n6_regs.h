@@ -1282,6 +1282,12 @@
 #define STM32N6_XSPI_DCR3_CSBOUND_POS 16U
 #define STM32N6_XSPI_DCR3_CSBOUND_MSK (0x1FUL << STM32N6_XSPI_DCR3_CSBOUND_POS)
 #define STM32N6_XSPI_DCR4_REFRESH_POS 0U
+/* 32 MB is 2^25 bytes, so DEVSIZE 24 (HAL_XSPI_SIZE_256MB, 256 Mbit). */
+#define STM32N6_XSPI_DCR1_DEVSIZE_32MB (24UL << STM32N6_XSPI_DCR1_DEVSIZE_POS)
+/* The PSRAM's global reset carries a 24-bit address; its data phases run on
+ * sixteen lines (HAL_XSPI_DATA_16_LINES, XSPI1 only). */
+#define STM32N6_XSPI_CCR_ADSIZE_24  (2UL << STM32N6_XSPI_CCR_ADSIZE_POS)
+#define STM32N6_XSPI_CCR_DMODE_16L  (5UL << STM32N6_XSPI_CCR_DMODE_POS)
 
 /* True random number generator, on its own AHB3 clock gate. */
 #define STM32N6_RCC_AHB3ENR         (STM32N6_RCC_BASE + 0x258U)

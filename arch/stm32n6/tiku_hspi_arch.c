@@ -7,9 +7,18 @@
  *
  * tiku_hspi_arch.c - STM32N6570-DK external PSRAM over XSPI1.
  *
- * H0 scaffold: every call checks its arguments and reports
- * TIKU_HSPI_ERR_STATE, as before a successful init.  The bodies land in H1
- * (init, identity, mode registers) through H5 (boot attach).
+ * H1: controller bring-up, identity, mode registers and the memory-mapped
+ * window.  tiku_hspi_read()/tiku_hspi_write() land in H2 and report
+ * TIKU_HSPI_ERR_STATE until then; tiku_hspi_attach() only runs the init until
+ * the tier attach lands in H5.
+ *
+ * Settings follow ST's DK BSP (STM32Cube_FW_N6 1.4.0, BSP_XSPI_RAM_Init and
+ * the aps256xx component): AP Memory 16-bit mode, CSHT 5 cycles, chip-select
+ * boundary 2^11 bytes, refresh 2*f_MHz - 4 cycles, DHQC, MR0 = 0x30
+ * (full drive, read latency 7, fixed), MR4 = 0x20 (write latency 7),
+ * MR8 = 0x40 (x16).  Two differences: the clock is IC3's 50 MHz, which the
+ * NOR driver owns, with no prescaler; and the XSPI I/O manager is neither
+ * reset nor written, since the NOR runs through it.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -24,7 +33,69 @@
 #include <stddef.h>
 
 #include "tiku_hspi_arch.h"
+#include "tiku_cpu_common.h"
+#include "tiku_device_select.h"
+#include "tiku_gpio_arch.h"
 #include "tiku_stm32n6_regs.h"
+
+/* IC3 as tiku_ospi_arch.c leaves it: PLL1 (1200 MHz) / 24 = 50 MHz. */
+#define HSPI_IC_INDEX           3U
+#define HSPI_IC_DIVIDER         24U
+
+/* Controller timing (BSP values; the refresh is recomputed for 50 MHz). */
+#define HSPI_CSHT_CYCLES        5U
+#define HSPI_CSBOUND            11U     /* split bursts at 2 KB */
+#define HSPI_REFRESH_CYCLES     ((2U * (TIKU_HSPI_CLOCK_HZ / 1000000UL)) - 4U)
+
+/* APS256XX commands: 8-bit instruction on 8 lines, single data rate. */
+#define CMD_READ_LINEAR         0x20U
+#define CMD_WRITE_LINEAR        0xA0U
+#define CMD_READ_REG            0x40U
+#define CMD_WRITE_REG           0xC0U
+#define CMD_GLOBAL_RESET        0xFFU
+
+/* Latency 7 in MR0 and MR4; the controller issues latency - 1 dummy cycles and
+ * DQS marks the data. */
+#define HSPI_LATENCY            7U
+#define HSPI_DUMMY              (HSPI_LATENCY - 1U)
+
+/* TIKU_HSPI_DEBUG prints the raw mode-register pairs init reads. */
+#if defined(TIKU_HSPI_DEBUG)
+#include <hal/tiku_printf_hal.h>
+#define HSPI_DBG(...)           TIKU_PRINTF(__VA_ARGS__)
+#else
+#define HSPI_DBG(...)           do { } while (0)
+#endif
+
+#define MR0_VALUE               0x30U
+#define MR4_VALUE               0x20U
+#define MR8_VALUE               0x40U
+#define MR1_VENDOR_MSK          0x1FU
+#define MR2_DENSITY_MSK         0x07U
+#define MR2_GENERATION_POS      3U
+#define MR2_GENERATION_MSK      0x03U
+
+/* tRST after a global reset; ST waits 1 ms. */
+#define HSPI_RESET_US           1000U
+#define HSPI_SPINS              2000000UL
+
+_Static_assert(HSPI_REFRESH_CYCLES == 96U, "PSRAM refresh at 50 MHz");
+
+typedef struct {
+    uint8_t  instruction;
+    uint8_t  use_address;
+    uint8_t  address_24;    /* 24-bit single-rate address (global reset) */
+    uint8_t  write;
+    uint8_t  dqs;
+    uint8_t  dummy_cycles;
+    uint32_t address;
+    void    *buf;
+    uint32_t len;
+} hspi_cmd_t;
+
+static uint8_t hspi_ready;
+static uint8_t hspi_mmap;
+static uint32_t hspi_err_count;
 
 /** @brief What tiku_hspi_attach() last returned; not attached until it runs. */
 static tiku_hspi_err_t hspi_boot_rc = TIKU_HSPI_ERR_STATE;
@@ -35,55 +106,473 @@ static int hspi_range_ok(uint32_t addr, uint32_t len) {
            len <= (TIKU_HSPI_SIZE_BYTES - addr);
 }
 
+static int hspi_wait(uint32_t reg, uint32_t mask, int want_set,
+                     unsigned long spins) {
+    while (spins-- > 0UL) {
+        uint32_t value = TIKU_REG32(reg) & mask;
+        if (want_set ? (value != 0UL) : (value == 0UL)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void hspi_finish(void) {
+    TIKU_REG32(STM32N6_XSPI1_FCR) = STM32N6_XSPI_FCR_ALL;
+}
+
+/** @brief Wait for FIFO room or data: 1 ready, 0 timeout, -1 transfer error. */
+static int hspi_wait_fifo(unsigned long spins) {
+    while (spins-- > 0UL) {
+        uint32_t status = TIKU_REG32(STM32N6_XSPI1_SR);
+        if ((status & STM32N6_XSPI_SR_TEF) != 0UL) {
+            return -1;
+        }
+        if ((status & (STM32N6_XSPI_SR_FTF | STM32N6_XSPI_SR_TCF)) != 0UL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static tiku_hspi_err_t hspi_fail(void) {
+    hspi_err_count++;
+    hspi_finish();
+    return TIKU_HSPI_ERR_TIMEOUT;
+}
+
+static void hspi_set_fmode(uint32_t fmode) {
+    uint32_t cr = TIKU_REG32(STM32N6_XSPI1_CR);
+    cr &= ~STM32N6_XSPI_CR_FMODE_MSK;
+    cr |= fmode << STM32N6_XSPI_CR_FMODE_POS;
+    TIKU_REG32(STM32N6_XSPI1_CR) = cr;
+}
+
+/** @brief Take the window down: abort the outstanding mapped access. */
+static tiku_hspi_err_t hspi_mmap_close(void) {
+    if (!hspi_mmap) {
+        return TIKU_HSPI_OK;
+    }
+    TIKU_REG32(STM32N6_XSPI1_CR) |= STM32N6_XSPI_CR_ABORT;
+    if (!hspi_wait(STM32N6_XSPI1_CR, STM32N6_XSPI_CR_ABORT, 0, HSPI_SPINS) ||
+        !hspi_wait(STM32N6_XSPI1_SR, STM32N6_XSPI_SR_BUSY, 0, HSPI_SPINS)) {
+        return hspi_fail();
+    }
+    hspi_finish();
+    hspi_set_fmode(0UL);
+    __asm__ volatile ("dsb\n\tisb" ::: "memory");
+    hspi_mmap = 0U;
+    return TIKU_HSPI_OK;
+}
+
+/**
+ * @brief Program the window's read and write commands and open it.
+ *
+ * Linear-burst read 0x20 and write 0xA0: 8-line DTR address, 16-line DTR
+ * data, latency 7, DQS on (read strobe, and the write data mask).
+ */
+static tiku_hspi_err_t hspi_mmap_open(void) {
+    if (hspi_mmap) {
+        return TIKU_HSPI_OK;
+    }
+    if (!hspi_wait(STM32N6_XSPI1_SR, STM32N6_XSPI_SR_BUSY, 0, HSPI_SPINS)) {
+        return hspi_fail();
+    }
+    hspi_finish();
+    hspi_set_fmode(0UL);
+
+    const uint32_t ccr = STM32N6_XSPI_CCR_IMODE_8L |
+                         STM32N6_XSPI_CCR_ADMODE_8L |
+                         STM32N6_XSPI_CCR_ADSIZE_32 |
+                         STM32N6_XSPI_CCR_ADDTR |
+                         STM32N6_XSPI_CCR_DMODE_16L |
+                         STM32N6_XSPI_CCR_DDTR |
+                         STM32N6_XSPI_CCR_DQSE;
+    const uint32_t tcr = STM32N6_XSPI_TCR_DHQC |
+                         (((uint32_t)HSPI_DUMMY << STM32N6_XSPI_TCR_DCYC_POS) &
+                          STM32N6_XSPI_TCR_DCYC_MSK);
+
+    TIKU_REG32(STM32N6_XSPI1_CCR)  = ccr;
+    TIKU_REG32(STM32N6_XSPI1_TCR)  = tcr;
+    TIKU_REG32(STM32N6_XSPI1_IR)   = CMD_READ_LINEAR;
+    TIKU_REG32(STM32N6_XSPI1_WCCR) = ccr;
+    TIKU_REG32(STM32N6_XSPI1_WTCR) = tcr;
+    TIKU_REG32(STM32N6_XSPI1_WIR)  = CMD_WRITE_LINEAR;
+
+    hspi_set_fmode(STM32N6_XSPI_FMODE_MMAP);
+    __asm__ volatile ("dsb\n\tisb" ::: "memory");
+    hspi_mmap = 1U;
+    return TIKU_HSPI_OK;
+}
+
+/** @brief One indirect command with the window already down. */
+static tiku_hspi_err_t hspi_cmd_run(const hspi_cmd_t *cmd) {
+    if (!hspi_wait(STM32N6_XSPI1_SR, STM32N6_XSPI_SR_BUSY, 0, HSPI_SPINS)) {
+        return hspi_fail();
+    }
+    hspi_finish();
+    hspi_set_fmode(cmd->write ? STM32N6_XSPI_FMODE_WRITE
+                              : STM32N6_XSPI_FMODE_READ);
+
+    uint32_t ccr = STM32N6_XSPI_CCR_IMODE_8L;
+    if (cmd->use_address) {
+        ccr |= STM32N6_XSPI_CCR_ADMODE_8L;
+        ccr |= cmd->address_24 ? STM32N6_XSPI_CCR_ADSIZE_24
+                               : (STM32N6_XSPI_CCR_ADSIZE_32 |
+                                  STM32N6_XSPI_CCR_ADDTR);
+    }
+    if (cmd->len != 0U) {
+        ccr |= STM32N6_XSPI_CCR_DMODE_8L | STM32N6_XSPI_CCR_DDTR;
+        if (cmd->dqs) {
+            ccr |= STM32N6_XSPI_CCR_DQSE;
+        }
+        TIKU_REG32(STM32N6_XSPI1_DLR) = cmd->len - 1UL;
+    }
+    TIKU_REG32(STM32N6_XSPI1_CCR) = ccr;
+    TIKU_REG32(STM32N6_XSPI1_TCR) =
+        STM32N6_XSPI_TCR_DHQC |
+        (((uint32_t)cmd->dummy_cycles << STM32N6_XSPI_TCR_DCYC_POS) &
+         STM32N6_XSPI_TCR_DCYC_MSK);
+    TIKU_REG32(STM32N6_XSPI1_IR) = cmd->instruction;
+    if (cmd->use_address) {
+        TIKU_REG32(STM32N6_XSPI1_AR) = cmd->address;
+    }
+
+    uint8_t *p = (uint8_t *)cmd->buf;
+    for (uint32_t i = 0U; i < cmd->len; i++) {
+        if (hspi_wait_fifo(HSPI_SPINS) <= 0) {
+            return hspi_fail();
+        }
+        if (cmd->write) {
+            TIKU_REG8(STM32N6_XSPI1_DR) = p[i];
+        } else {
+            p[i] = TIKU_REG8(STM32N6_XSPI1_DR);
+        }
+    }
+
+    /* Drain what a DTR read leaves in the FIFO (FLEVEL, SR[14:8]). */
+    while ((TIKU_REG32(STM32N6_XSPI1_SR) & (127UL << 8)) != 0UL) {
+        (void)TIKU_REG8(STM32N6_XSPI1_DR);
+    }
+
+    if (!hspi_wait(STM32N6_XSPI1_SR, STM32N6_XSPI_SR_TCF, 1, HSPI_SPINS) ||
+        !hspi_wait(STM32N6_XSPI1_SR, STM32N6_XSPI_SR_BUSY, 0, HSPI_SPINS) ||
+        (TIKU_REG32(STM32N6_XSPI1_SR) & STM32N6_XSPI_SR_TEF) != 0UL) {
+        return hspi_fail();
+    }
+    hspi_finish();
+    return TIKU_HSPI_OK;
+}
+
+/**
+ * @brief Run one indirect command, leaving the window as it found it.
+ *
+ * The window must not stay down: the LTDC and DCMIPP stall on it.  A failed
+ * reopen outranks the command's own result.
+ */
+static tiku_hspi_err_t hspi_cmd(const hspi_cmd_t *cmd) {
+    uint8_t was_mapped = hspi_mmap;
+    tiku_hspi_err_t rc = hspi_mmap_close();
+    if (rc != TIKU_HSPI_OK) {
+        return rc;
+    }
+    rc = hspi_cmd_run(cmd);
+    if (was_mapped) {
+        tiku_hspi_err_t reopen = hspi_mmap_open();
+        if (reopen != TIKU_HSPI_OK) {
+            rc = reopen;
+        }
+    }
+    return rc;
+}
+
+/**
+ * @brief Read the even-aligned register pair holding MRn.
+ *
+ * The DDR beat carries two registers, and the part answers any address with
+ * the pair {MR(n & ~1), MR(n | 1)}: a read at 1 returns MR0 and MR1, not MR1
+ * and MR2 (measured on the DK; ST's APS256XX_ReadID assumes the latter).
+ * Dummy cycles 6 and 13 read the same, since DQS marks the data.
+ */
+static tiku_hspi_err_t hspi_mr_pair(uint8_t mr, uint8_t out[2]) {
+    const hspi_cmd_t cmd = {
+        .instruction = CMD_READ_REG, .use_address = 1U, .address_24 = 0U,
+        .write = 0U, .dqs = 1U, .dummy_cycles = HSPI_DUMMY,
+        .address = (uint32_t)(mr & ~1U), .buf = out, .len = 2U,
+    };
+    return hspi_cmd(&cmd);
+}
+
+/** @brief Read one mode register. */
+static tiku_hspi_err_t hspi_mr_read(uint8_t mr, uint8_t *out) {
+    uint8_t pair[2] = { 0U, 0U };
+    tiku_hspi_err_t rc = hspi_mr_pair(mr, pair);
+    *out = pair[mr & 1U];
+    return rc;
+}
+
+/** @brief Identity from MR1 and MR2, which sit in different pairs. */
+static tiku_hspi_err_t hspi_identity(tiku_hspi_id_t *out) {
+    uint8_t mr1 = 0U;
+    uint8_t mr2 = 0U;
+    tiku_hspi_err_t rc = hspi_mr_read(1U, &mr1);
+    if (rc == TIKU_HSPI_OK) {
+        rc = hspi_mr_read(2U, &mr2);
+    }
+    out->vendor     = mr1 & MR1_VENDOR_MSK;
+    out->density    = mr2 & MR2_DENSITY_MSK;
+    out->generation = (mr2 >> MR2_GENERATION_POS) & MR2_GENERATION_MSK;
+    return rc;
+}
+
+/** @brief Write MRn; the second byte of the DTR beat is ignored. */
+static tiku_hspi_err_t hspi_mr_write(uint8_t mr, uint8_t val) {
+    uint8_t data[2] = { val, 0U };
+    const hspi_cmd_t cmd = {
+        .instruction = CMD_WRITE_REG, .use_address = 1U, .address_24 = 0U,
+        .write = 1U, .dqs = 0U, .dummy_cycles = 0U,
+        .address = mr, .buf = data, .len = 2U,
+    };
+    return hspi_cmd(&cmd);
+}
+
+static tiku_hspi_err_t hspi_global_reset(void) {
+    const hspi_cmd_t cmd = {
+        .instruction = CMD_GLOBAL_RESET, .use_address = 1U, .address_24 = 1U,
+        .write = 1U, .dqs = 0U, .dummy_cycles = 0U,
+        .address = 0U, .buf = NULL, .len = 0U,
+    };
+    tiku_hspi_err_t rc = hspi_cmd(&cmd);
+    tiku_cpu_stm32n6_delay_us(HSPI_RESET_US);
+    return rc;
+}
+
+static int hspi_mr_readable(uint8_t mr) {
+    return mr <= 4U || mr == 8U;
+}
+
+static int hspi_mr_writable(uint8_t mr) {
+    return mr == 0U || mr == 4U || mr == 8U;
+}
+
+/** @brief Port 1 pins at AF9 with pull-ups, as ST's BSP sets them. */
+static void hspi_pins(void) {
+    static const uint8_t ctrl[] = {
+        TIKU_BOARD_HSPI_NCS_PIN, TIKU_BOARD_HSPI_DQS0_PIN,
+        TIKU_BOARD_HSPI_DQS1_PIN, TIKU_BOARD_HSPI_CLK_PIN,
+    };
+    uint32_t pupdr;
+
+    pupdr = TIKU_REG32(STM32N6_GPIO_PUPDR(TIKU_BOARD_HSPI_CTRL_PORT));
+    for (size_t i = 0U; i < sizeof(ctrl); i++) {
+        tiku_stm32n6_gpio_init_alt(TIKU_BOARD_HSPI_CTRL_PORT, ctrl[i],
+                                   TIKU_BOARD_HSPI_AF);
+        pupdr &= ~(3UL << (ctrl[i] * 2U));
+        pupdr |= 1UL << (ctrl[i] * 2U);
+    }
+    TIKU_REG32(STM32N6_GPIO_PUPDR(TIKU_BOARD_HSPI_CTRL_PORT)) = pupdr;
+
+    for (uint8_t pin = 0U; pin < 16U; pin++) {
+        tiku_stm32n6_gpio_init_alt(TIKU_BOARD_HSPI_DATA_PORT, pin,
+                                   TIKU_BOARD_HSPI_AF);
+    }
+    TIKU_REG32(STM32N6_GPIO_PUPDR(TIKU_BOARD_HSPI_DATA_PORT)) = 0x55555555UL;
+}
+
+/** @brief IC3 enabled at PLL1 / 24, as the NOR driver configures it. */
+static int hspi_clock_ok(void) {
+    uint32_t ic = TIKU_REG32(STM32N6_RCC_ICCFGR(HSPI_IC_INDEX));
+    uint32_t want = (STM32N6_IC_SEL_PLL1 << STM32N6_IC_SEL_POS) |
+                    ((HSPI_IC_DIVIDER - 1UL) << STM32N6_IC_INT_POS);
+    return (TIKU_REG32(STM32N6_RCC_DIVENR) & (1UL << (HSPI_IC_INDEX - 1U))) != 0UL &&
+           (ic & (STM32N6_IC_SEL_MSK | STM32N6_IC_INT_MSK)) == want;
+}
+
+/** @brief Port 1 routed straight to XSPI1 on NCS1 (MUXEN, MODE, O1 clear). */
+static int hspi_xspim_ok(void) {
+    uint32_t m = TIKU_REG32(STM32N6_XSPIM_CR);
+    if ((m & (STM32N6_XSPIM_CR_MUXEN | STM32N6_XSPIM_CR_MODE)) != 0UL) {
+        return 0;
+    }
+    /* With the override off, port 1 follows XSPI1's own CSSEL (NCS1 here). */
+    return (m & STM32N6_XSPIM_CR_CSSEL_OVR_EN) == 0UL ||
+           (m & STM32N6_XSPIM_CR_CSSEL_OVR_O1) == 0UL;
+}
+
 tiku_hspi_err_t tiku_hspi_init(void) {
-    return TIKU_HSPI_ERR_STATE;
+    if (hspi_ready) {
+        return TIKU_HSPI_OK;
+    }
+    if (!hspi_clock_ok()) {
+        return TIKU_HSPI_ERR_STATE;
+    }
+
+    uint32_t ccipr = TIKU_REG32(STM32N6_RCC_CCIPR6);
+    ccipr &= ~STM32N6_CCIPR6_XSPI1SEL_MSK;
+    ccipr |= STM32N6_CCIPR6_XSPI1SEL_IC3;
+    TIKU_REG32(STM32N6_RCC_CCIPR6) = ccipr;
+
+    TIKU_REG32(STM32N6_RCC_AHB5ENR) |= STM32N6_RCC_AHB5ENR_XSPI1;
+    TIKU_REG32(STM32N6_RCC_AHB4ENR) |= STM32N6_RCC_AHB4ENR_GPIOO |
+                                       STM32N6_RCC_AHB4ENR_GPIOP;
+    (void)TIKU_REG32(STM32N6_RCC_AHB5ENR);
+
+    /* XSPI1 alone: a reset of the I/O manager would cut the NOR off. */
+    TIKU_REG32(STM32N6_RCC_AHB5RSTSR) = STM32N6_RCC_AHB5RSTSR_XSPI1;
+    (void)TIKU_REG32(STM32N6_RCC_AHB5RSTSR);
+    TIKU_REG32(STM32N6_RCC_AHB5RSTCR) = STM32N6_RCC_AHB5RSTCR_XSPI1;
+    (void)TIKU_REG32(STM32N6_RCC_AHB5RSTCR);
+    hspi_mmap = 0U;
+
+    /* VDDIO2 powers ports O and P: monitor, wait for the rail, then declare
+     * it valid at 1.8 V (the same sequence as VDDIO3 for the NOR). */
+    TIKU_REG32(STM32N6_PWR_SVMCR3) |= STM32N6_PWR_SVMCR3_VDDIO2VMEN;
+    if (!hspi_wait(STM32N6_PWR_SVMCR3, STM32N6_PWR_SVMCR3_VDDIO2RDY, 1,
+                   HSPI_SPINS)) {
+        return TIKU_HSPI_ERR_TIMEOUT;
+    }
+    TIKU_REG32(STM32N6_PWR_SVMCR3) |= STM32N6_PWR_SVMCR3_VDDIO2SV |
+                                      STM32N6_PWR_SVMCR3_VDDIO2VRSEL;
+
+    hspi_pins();
+
+    if (!hspi_xspim_ok()) {
+        return TIKU_HSPI_ERR_STATE;
+    }
+
+    TIKU_REG32(STM32N6_XSPI1_CR)   = 0UL;            /* NCS1, configure disabled */
+    TIKU_REG32(STM32N6_XSPI1_DCR1) =
+        STM32N6_XSPI_DCR1_MTYP_APMEM16 |
+        STM32N6_XSPI_DCR1_DEVSIZE_32MB |
+        ((HSPI_CSHT_CYCLES - 1UL) << STM32N6_XSPI_DCR1_CSHT_POS);
+    TIKU_REG32(STM32N6_XSPI1_DCR2) = STM32N6_XSPI_DCR2_PRESCALER(0U);
+    TIKU_REG32(STM32N6_XSPI1_DCR3) =
+        (HSPI_CSBOUND << STM32N6_XSPI_DCR3_CSBOUND_POS) &
+        STM32N6_XSPI_DCR3_CSBOUND_MSK;
+    TIKU_REG32(STM32N6_XSPI1_DCR4) =
+        (uint32_t)HSPI_REFRESH_CYCLES << STM32N6_XSPI_DCR4_REFRESH_POS;
+    TIKU_REG32(STM32N6_XSPI1_TCR)  = STM32N6_XSPI_TCR_DHQC;
+    TIKU_REG32(STM32N6_XSPI1_CR)   = STM32N6_XSPI_CR_EN;
+
+    tiku_hspi_err_t rc = hspi_global_reset();
+    if (rc != TIKU_HSPI_OK) {
+        return rc;
+    }
+
+    /* Latencies first: the reads below assume MR0's latency 7. */
+    static const uint8_t mr_cfg[][2] = {
+        { 0U, MR0_VALUE }, { 4U, MR4_VALUE }, { 8U, MR8_VALUE },
+    };
+    for (size_t i = 0U; i < sizeof(mr_cfg) / sizeof(mr_cfg[0]); i++) {
+        rc = hspi_mr_write(mr_cfg[i][0], mr_cfg[i][1]);
+        if (rc != TIKU_HSPI_OK) {
+            return rc;
+        }
+    }
+
+#if defined(TIKU_HSPI_DEBUG)
+    for (uint8_t mr = 0U; mr <= 8U; mr += 2U) {
+        uint8_t dbg[2] = { 0U, 0U };
+        tiku_hspi_err_t drc = hspi_mr_pair(mr, dbg);
+        HSPI_DBG("hspi dbg: MR%u/%u rc=%d raw=%02x %02x\n",
+                 (unsigned)mr, (unsigned)mr + 1U, (int)drc,
+                 (unsigned)dbg[0], (unsigned)dbg[1]);
+    }
+#endif
+
+    tiku_hspi_id_t id;
+    rc = hspi_identity(&id);
+    if (rc != TIKU_HSPI_OK) {
+        return rc;
+    }
+    if (id.vendor != TIKU_HSPI_VENDOR_APMEMORY ||
+        id.density != TIKU_HSPI_DENSITY_256M) {
+        return TIKU_HSPI_ERR_ID;
+    }
+    for (size_t i = 0U; i < sizeof(mr_cfg) / sizeof(mr_cfg[0]); i++) {
+        uint8_t v = 0U;
+        rc = hspi_mr_read(mr_cfg[i][0], &v);
+        if (rc != TIKU_HSPI_OK) {
+            return rc;
+        }
+        if (v != mr_cfg[i][1]) {
+            HSPI_DBG("hspi dbg: MR%u=%02x want %02x\n",
+                     (unsigned)mr_cfg[i][0], (unsigned)v,
+                     (unsigned)mr_cfg[i][1]);
+            return TIKU_HSPI_ERR_ID;
+        }
+    }
+
+    hspi_ready = 1U;
+    rc = hspi_mmap_open();
+    if (rc != TIKU_HSPI_OK) {
+        hspi_ready = 0U;
+    }
+    return rc;
 }
 
 tiku_hspi_err_t tiku_hspi_read_id(tiku_hspi_id_t *out) {
     if (out == NULL) {
         return TIKU_HSPI_ERR_ARG;
     }
-    return TIKU_HSPI_ERR_STATE;
+    if (!hspi_ready) {
+        return TIKU_HSPI_ERR_STATE;
+    }
+    return hspi_identity(out);
 }
 
 tiku_hspi_err_t tiku_hspi_reg_read(uint8_t mr, uint8_t *out) {
-    (void)mr;
-    if (out == NULL) {
+    if (out == NULL || !hspi_mr_readable(mr)) {
         return TIKU_HSPI_ERR_ARG;
     }
-    return TIKU_HSPI_ERR_STATE;
+    if (!hspi_ready) {
+        return TIKU_HSPI_ERR_STATE;
+    }
+    uint8_t v = 0U;
+    tiku_hspi_err_t rc = hspi_mr_read(mr, &v);
+    if (rc == TIKU_HSPI_OK) {
+        *out = v;
+    }
+    return rc;
 }
 
 tiku_hspi_err_t tiku_hspi_reg_write(uint8_t mr, uint8_t val) {
-    (void)mr;
-    (void)val;
-    return TIKU_HSPI_ERR_STATE;
+    if (!hspi_mr_writable(mr)) {
+        return TIKU_HSPI_ERR_ARG;
+    }
+    if (!hspi_ready) {
+        return TIKU_HSPI_ERR_STATE;
+    }
+    return hspi_mr_write(mr, val);
 }
 
 tiku_hspi_err_t tiku_hspi_read(uint32_t addr, void *buf, uint32_t len) {
     if (buf == NULL || !hspi_range_ok(addr, len)) {
         return TIKU_HSPI_ERR_ARG;
     }
-    return TIKU_HSPI_ERR_STATE;
+    return TIKU_HSPI_ERR_STATE;     /* H2 */
 }
 
 tiku_hspi_err_t tiku_hspi_write(uint32_t addr, const void *buf, uint32_t len) {
     if (buf == NULL || !hspi_range_ok(addr, len)) {
         return TIKU_HSPI_ERR_ARG;
     }
-    return TIKU_HSPI_ERR_STATE;
+    return TIKU_HSPI_ERR_STATE;     /* H2 */
 }
 
 tiku_hspi_err_t tiku_hspi_mmap_enable(void) {
-    return TIKU_HSPI_ERR_STATE;
+    if (!hspi_ready) {
+        return TIKU_HSPI_ERR_STATE;
+    }
+    return hspi_mmap_open();
 }
 
 tiku_hspi_err_t tiku_hspi_mmap_disable(void) {
-    return TIKU_HSPI_OK;
+    return hspi_mmap_close();
 }
 
 tiku_hspi_err_t tiku_hspi_attach(void) {
-    hspi_boot_rc = tiku_hspi_init();
+    hspi_boot_rc = tiku_hspi_init();    /* the tier attach lands in H5 */
     return hspi_boot_rc;
 }
 
@@ -92,13 +581,13 @@ tiku_hspi_err_t tiku_hspi_boot_status(void) {
 }
 
 unsigned long tiku_hspi_clock_hz(void) {
-    return 0UL;
+    return hspi_ready ? TIKU_HSPI_CLOCK_HZ : 0UL;
 }
 
 int tiku_hspi_ready(void) {
-    return 0;
+    return hspi_ready ? 1 : 0;
 }
 
 uint32_t tiku_hspi_errors(void) {
-    return 0U;
+    return hspi_err_count;
 }
