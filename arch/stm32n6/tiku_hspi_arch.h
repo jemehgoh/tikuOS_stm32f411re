@@ -135,16 +135,28 @@ tiku_hspi_err_t tiku_hspi_reg_read(uint8_t mr, uint8_t *out);
  */
 tiku_hspi_err_t tiku_hspi_reg_write(uint8_t mr, uint8_t val);
 
+/*
+ * Cache rules for direct-pointer users of the window (TIKU_HSPI_MMAP_BASE +
+ * offset), as for AXISRAM: clean the D-cache over a buffer after the CPU
+ * writes it and before a DMA master reads it; invalidate it after a DMA
+ * master writes and before the CPU reads.  The window is write-through
+ * cacheable under the default memory map until the MPU region (H3) makes it
+ * write-back; the rules hold for both.  tiku_hspi_read()/tiku_hspi_write() do
+ * this themselves.  Mapped accesses report failures as bus faults, not return
+ * codes.
+ */
+
 /**
  * @brief Copy out of the PSRAM through the window.
  *
- * Invalidates the D-cache over the range first, so data a DMA master wrote is
- * seen.
+ * Cleans, then invalidates, the D-cache over the range first, so data a DMA
+ * master wrote is seen and no dirty line sharing the range's edges is lost.
  *
  * @param addr  Byte offset into the device
  * @param buf   Destination
  * @param len   Byte count
- * @return TIKU_HSPI_OK, TIKU_HSPI_ERR_ARG, or TIKU_HSPI_ERR_STATE
+ * @return TIKU_HSPI_OK, TIKU_HSPI_ERR_ARG, TIKU_HSPI_ERR_STATE before init,
+ *         or TIKU_HSPI_ERR_TIMEOUT if the window would not reopen
  */
 tiku_hspi_err_t tiku_hspi_read(uint32_t addr, void *buf, uint32_t len);
 
@@ -156,7 +168,8 @@ tiku_hspi_err_t tiku_hspi_read(uint32_t addr, void *buf, uint32_t len);
  * @param addr  Byte offset into the device
  * @param buf   Source
  * @param len   Byte count
- * @return TIKU_HSPI_OK, TIKU_HSPI_ERR_ARG, or TIKU_HSPI_ERR_STATE
+ * @return TIKU_HSPI_OK, TIKU_HSPI_ERR_ARG, TIKU_HSPI_ERR_STATE before init,
+ *         or TIKU_HSPI_ERR_TIMEOUT if the window would not reopen
  */
 tiku_hspi_err_t tiku_hspi_write(uint32_t addr, const void *buf, uint32_t len);
 

@@ -8,9 +8,10 @@
  * tiku_hspi_arch.c - STM32N6570-DK external PSRAM over XSPI1.
  *
  * H1: controller bring-up, identity, mode registers and the memory-mapped
- * window.  tiku_hspi_read()/tiku_hspi_write() land in H2 and report
- * TIKU_HSPI_ERR_STATE until then; tiku_hspi_attach() only runs the init until
- * the tier attach lands in H5.
+ * window.  H2: tiku_hspi_read()/tiku_hspi_write() through the window.  The
+ * window is write-through cacheable (the default memory map) until the H3 MPU
+ * region; tiku_hspi_attach() only runs the init until the tier attach lands
+ * in H5.
  *
  * Settings follow ST's DK BSP (STM32Cube_FW_N6 1.4.0, BSP_XSPI_RAM_Init and
  * the aps256xx component): AP Memory 16-bit mode, CSHT 5 cycles, chip-select
@@ -31,8 +32,10 @@
 #endif
 
 #include <stddef.h>
+#include <string.h>
 
 #include "tiku_hspi_arch.h"
+#include "tiku_cache_arch.h"
 #include "tiku_cpu_common.h"
 #include "tiku_device_select.h"
 #include "tiku_gpio_arch.h"
@@ -550,14 +553,41 @@ tiku_hspi_err_t tiku_hspi_read(uint32_t addr, void *buf, uint32_t len) {
     if (buf == NULL || !hspi_range_ok(addr, len)) {
         return TIKU_HSPI_ERR_ARG;
     }
-    return TIKU_HSPI_ERR_STATE;     /* H2 */
+    if (!hspi_ready) {
+        return TIKU_HSPI_ERR_STATE;
+    }
+    tiku_hspi_err_t rc = hspi_mmap_open();
+    if (rc != TIKU_HSPI_OK) {
+        return rc;
+    }
+    const void *src = (const void *)(uintptr_t)(TIKU_HSPI_MMAP_BASE + addr);
+    /* Clean first: invalidate drops whole lines, and an edge line may hold a
+     * direct-pointer user's dirty data once the region is write-back (H3). */
+    tiku_stm32n6_dcache_clean(src, len);
+    tiku_stm32n6_dcache_invalidate(src, len);
+    memcpy(buf, src, len);
+    return TIKU_HSPI_OK;
 }
 
 tiku_hspi_err_t tiku_hspi_write(uint32_t addr, const void *buf, uint32_t len) {
     if (buf == NULL || !hspi_range_ok(addr, len)) {
         return TIKU_HSPI_ERR_ARG;
     }
-    return TIKU_HSPI_ERR_STATE;     /* H2 */
+    if (!hspi_ready) {
+        return TIKU_HSPI_ERR_STATE;
+    }
+    tiku_hspi_err_t rc = hspi_mmap_open();
+    if (rc != TIKU_HSPI_OK) {
+        return rc;
+    }
+    void *dst = (void *)(uintptr_t)(TIKU_HSPI_MMAP_BASE + addr);
+    memcpy(dst, buf, len);
+    __asm__ volatile ("dsb" ::: "memory");
+    /* A no-op while the window is write-through; pushes dirty lines out to
+     * the PSRAM, where DMA masters read, once it is write-back. */
+    tiku_stm32n6_dcache_clean(dst, len);
+    __asm__ volatile ("dsb" ::: "memory");
+    return TIKU_HSPI_OK;
 }
 
 tiku_hspi_err_t tiku_hspi_mmap_enable(void) {
