@@ -68,6 +68,13 @@
 #define STM32N6_LTDC_IER2           (STM32N6_LTDC_BASE_NS + 0x064U)
 #define STM32N6_LTDC_ISR2           (STM32N6_LTDC_BASE_NS + 0x068U)
 #define STM32N6_LTDC_ICR2           (STM32N6_LTDC_BASE_NS + 0x06CU)
+#define STM32N6_LTDC_CDSR           (STM32N6_LTDC_BASE_NS + 0x048U)
+#define STM32N6_LTDC_CDSR_VSYNCS    (1UL << 2)
+/* Output CRC: GCR.CRCEN computes a 16-bit CRC of every frame into CCRCR;
+ * ISR.CRCIF sets when a frame's CRC differs from ECRCR. */
+#define STM32N6_LTDC_ECRCR          (STM32N6_LTDC_BASE_NS + 0x078U)
+#define STM32N6_LTDC_CCRCR          (STM32N6_LTDC_BASE_NS + 0x07CU)
+#define STM32N6_LTDC_CRC_MSK        0xFFFFUL
 
 /* Common layer register offsets; layer is zero-based (0 or 1). */
 #define STM32N6_LTDC_LAYER_STRIDE   0x100UL
@@ -96,6 +103,7 @@
 #define STM32N6_LTDC_TIMING_V_MSK   (0xFFFFUL << STM32N6_LTDC_TIMING_V_POS)
 #define STM32N6_LTDC_GCR_LTDCEN     (1UL << 0)
 #define STM32N6_LTDC_GCR_DEN        (1UL << 16)
+#define STM32N6_LTDC_GCR_CRCEN      (1UL << 19)
 #define STM32N6_LTDC_GCR_PCPOL      (1UL << 28)
 #define STM32N6_LTDC_GCR_DEPOL      (1UL << 29)
 #define STM32N6_LTDC_GCR_VSPOL      (1UL << 30)
@@ -404,6 +412,28 @@
 #define STM32N6_RIFSC_RISC_SECCFGR2   (STM32N6_RIFSC_BASE + 0x018U)
 #define STM32N6_RIFSC_RISC_PRIVCFGR2  (STM32N6_RIFSC_BASE + 0x038U)
 #define STM32N6_RIFSC_DCMIPP_BIT      (1UL << 29)
+
+/* RISAF11 filters XSPI1 (external RAM; RISAF12 is XSPI2), secure view.  With
+ * no region configured its default rule applies.  IASR.IAEF sets on a denied
+ * access and IAESR0/IADDR0 record the first one: CID, secure, privileged,
+ * read/write, and the address. */
+#define STM32N6_RISAF11_BASE          0x54030000UL
+#define STM32N6_RISAF11_CR            (STM32N6_RISAF11_BASE + 0x000U)
+#define STM32N6_RISAF11_IASR          (STM32N6_RISAF11_BASE + 0x008U)
+#define STM32N6_RISAF11_IACR          (STM32N6_RISAF11_BASE + 0x00CU)
+#define STM32N6_RISAF11_IAESR0        (STM32N6_RISAF11_BASE + 0x020U)
+#define STM32N6_RISAF11_IADDR0        (STM32N6_RISAF11_BASE + 0x024U)
+#define STM32N6_RISAF11_REG_CFGR(n)   (STM32N6_RISAF11_BASE + 0x040U + 0x40U * (n))
+#define STM32N6_RISAF_IASR_CAEF       (1UL << 0)  /* configuration access */
+#define STM32N6_RISAF_IASR_IAEF       (1UL << 1)  /* illegal data access */
+
+/* Illegal access controller, secure view; RISAF11 reports on ISR[4] bit 21
+ * (ST's RIF_AWARE_PERIPH_INDEX_RISAF11). */
+#define STM32N6_IAC_BASE              0x54025000UL
+#define STM32N6_IAC_ISR(n)            (STM32N6_IAC_BASE + 0x080U + 4U * (n))
+#define STM32N6_IAC_ICR(n)            (STM32N6_IAC_BASE + 0x100U + 4U * (n))
+#define STM32N6_IAC_RISAF11_REG       4U
+#define STM32N6_IAC_RISAF11_BIT       (1UL << 21)
 
 #define STM32N6_GPDMA_BASE          0x58020000UL
 #define STM32N6_GPDMA_SECCFGR       (STM32N6_GPDMA_BASE + 0x00U)
