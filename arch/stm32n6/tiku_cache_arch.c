@@ -114,6 +114,17 @@ void tiku_stm32n6_dcache_invalidate(const void *addr, size_t len) {
     dcache_range(STM32N6_SCB_DCIMVAC, addr, len);
 }
 
+void tiku_stm32n6_dcache_clean_invalidate(const void *addr, size_t len) {
+    dcache_range(STM32N6_SCB_DCCIMVAC, addr, len);
+}
+
+void tiku_stm32n6_dcache_clean_all(void) {
+    if ((TIKU_REG32(STM32N6_SCB_CCR) & STM32N6_SCB_CCR_DC) == 0UL) {
+        return;                                  /* nothing to maintain */
+    }
+    dcache_all(STM32N6_SCB_DCCISW);
+}
+
 void tiku_stm32n6_icache_invalidate(void) {
     if ((TIKU_REG32(STM32N6_SCB_CCR) & STM32N6_SCB_CCR_IC) == 0UL) {
         return;                                  /* nothing cached to drop */

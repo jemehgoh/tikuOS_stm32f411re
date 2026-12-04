@@ -8,10 +8,17 @@
  * tiku_hspi_arch.c - STM32N6570-DK external PSRAM over XSPI1.
  *
  * H1: controller bring-up, identity, mode registers and the memory-mapped
- * window.  H2: tiku_hspi_read()/tiku_hspi_write() through the window.  The
- * window is write-through cacheable (the default memory map) until the H3 MPU
- * region; tiku_hspi_attach() only runs the init until the tier attach lands
- * in H5.
+ * window.  H2: tiku_hspi_read()/tiku_hspi_write() through the window.  H3: a
+ * successful init makes the window write-back cacheable with MPU region
+ * TIKU_MPU_REGION_HSPI (execute-never); a failed one makes it Device, so the
+ * CPU never speculates into a dead aperture.  tiku_hspi_attach() only runs
+ * the init until the tier attach lands in H5.
+ *
+ * Write-back means dirty PSRAM lines can sit in the D-cache.  Whenever the
+ * window goes down (indirect mode-register commands, mmap_disable), the
+ * driver first masks interrupts, cleans the whole D-cache and switches the
+ * region to Device: an eviction or a speculative read while the controller
+ * is out of mapped mode would fault or lose data.
  *
  * Settings follow ST's DK BSP (STM32Cube_FW_N6 1.4.0, BSP_XSPI_RAM_Init and
  * the aps256xx component): AP Memory 16-bit mode, CSHT 5 cycles, chip-select
@@ -39,6 +46,7 @@
 #include "tiku_cpu_common.h"
 #include "tiku_device_select.h"
 #include "tiku_gpio_arch.h"
+#include "tiku_mpu_arch.h"
 #include "tiku_stm32n6_regs.h"
 
 /* IC3 as tiku_ospi_arch.c leaves it: PLL1 (1200 MHz) / 24 = 50 MHz. */
@@ -61,6 +69,21 @@
  * DQS marks the data. */
 #define HSPI_LATENCY            7U
 #define HSPI_DUMMY              (HSPI_LATENCY - 1U)
+#define HSPI_CS_TIMEOUT         0x34U   /* LPTR, kernel clocks (~1 us) */
+
+/* DEVSIZE one step above the 32 MB part.  The core fills a cache line
+ * critical-word first; for the device's last line that wrapping burst
+ * becomes a linear read running past the end.  Past DEVSIZE that read
+ * leaves XSPI1 in a state where the next write-back stream stalls the bus
+ * for good (seen on the DK in H3; write-through survived it).  With 64 MB
+ * declared the overrun is an ordinary read: the part ignores the address
+ * bit above its size and wraps to 0, and the extra bytes are discarded.
+ * The window and the MPU region stay 32 MB. */
+#define HSPI_DEVSIZE            STM32N6_XSPI_DCR1_DEVSIZE_64MB
+
+/* XSPI1's 256 MB aperture past the 32 MB device. */
+#define HSPI_GUARD_BASE         (TIKU_HSPI_MMAP_BASE + TIKU_HSPI_SIZE_BYTES)
+#define HSPI_GUARD_LIMIT        0x9FFFFFFFUL
 
 /* TIKU_HSPI_DEBUG prints the raw mode-register pairs init reads. */
 #if defined(TIKU_HSPI_DEBUG)
@@ -100,6 +123,12 @@ static uint8_t hspi_ready;
 static uint8_t hspi_mmap;
 static uint32_t hspi_err_count;
 
+/** @brief Set once init has programmed the MPU region (either outcome). */
+static uint8_t hspi_mpu_on;
+
+/** @brief Cache mode the region has while the window is up. */
+static tiku_hspi_cache_t hspi_cache = TIKU_HSPI_CACHE_OFF;
+
 /** @brief What tiku_hspi_attach() last returned; not attached until it runs. */
 static tiku_hspi_err_t hspi_boot_rc = TIKU_HSPI_ERR_STATE;
 
@@ -107,6 +136,55 @@ static tiku_hspi_err_t hspi_boot_rc = TIKU_HSPI_ERR_STATE;
 static int hspi_range_ok(uint32_t addr, uint32_t len) {
     return len != 0U && addr <= TIKU_HSPI_SIZE_BYTES &&
            len <= (TIKU_HSPI_SIZE_BYTES - addr);
+}
+
+static uint32_t hspi_irq_off(void) {
+    uint32_t primask;
+    __asm__ volatile ("mrs %0, primask\n\tcpsid i" : "=r" (primask) ::
+                      "memory");
+    return primask;
+}
+
+static void hspi_irq_restore(uint32_t primask) {
+    __asm__ volatile ("msr primask, %0" :: "r" (primask) : "memory");
+}
+
+/** @brief Program the window's region with one memory attribute. */
+static int hspi_region(uint8_t attr) {
+    return tiku_stm32n6_mpu_region_set(TIKU_MPU_REGION_HSPI,
+                                       TIKU_HSPI_MMAP_BASE,
+                                       TIKU_HSPI_MMAP_BASE +
+                                           TIKU_HSPI_SIZE_BYTES - 1UL,
+                                       attr, 1);
+}
+
+static uint8_t hspi_cache_attr(tiku_hspi_cache_t mode) {
+    switch (mode) {
+    case TIKU_HSPI_CACHE_WB: return TIKU_MPU_ATTR_WB;
+    case TIKU_HSPI_CACHE_WT: return TIKU_MPU_ATTR_WT;
+    default:                 return TIKU_MPU_ATTR_DEVICE;
+    }
+}
+
+/**
+ * @brief Make the window safe to take down: no dirty PSRAM line left in the
+ *        D-cache, and no cacheable or speculative access to the aperture.
+ *
+ * Call with interrupts masked.  Nothing to do before init programs the MPU.
+ */
+static void hspi_quiesce(void) {
+    if (!hspi_mpu_on) {
+        return;
+    }
+    tiku_stm32n6_dcache_clean_all();
+    (void)hspi_region(TIKU_MPU_ATTR_DEVICE);
+}
+
+/** @brief Give the open window its cache mode back. */
+static void hspi_resume(void) {
+    if (hspi_mpu_on && hspi_mmap) {
+        (void)hspi_region(hspi_cache_attr(hspi_cache));
+    }
 }
 
 static int hspi_wait(uint32_t reg, uint32_t mask, int want_set,
@@ -202,6 +280,12 @@ static tiku_hspi_err_t hspi_mmap_open(void) {
     TIKU_REG32(STM32N6_XSPI1_WTCR) = tcr;
     TIKU_REG32(STM32N6_XSPI1_WIR)  = CMD_WRITE_LINEAR;
 
+    /* Release chip select once the prefetch FIFO has sat full this many
+     * cycles, as ST's PSRAM example does, rather than hold a read open
+     * while the window idles. */
+    TIKU_REG32(STM32N6_XSPI1_LPTR) = HSPI_CS_TIMEOUT;
+    TIKU_REG32(STM32N6_XSPI1_CR) |= STM32N6_XSPI_CR_TCEN;
+
     hspi_set_fmode(STM32N6_XSPI_FMODE_MMAP);
     __asm__ volatile ("dsb\n\tisb" ::: "memory");
     hspi_mmap = 1U;
@@ -275,16 +359,25 @@ static tiku_hspi_err_t hspi_cmd_run(const hspi_cmd_t *cmd) {
  */
 static tiku_hspi_err_t hspi_cmd(const hspi_cmd_t *cmd) {
     uint8_t was_mapped = hspi_mmap;
+    /* With the MPU region live, nothing may dirty or touch the window
+     * between the clean and the reopen. */
+    uint32_t primask = hspi_mpu_on ? hspi_irq_off() : 0U;
+    hspi_quiesce();
+
     tiku_hspi_err_t rc = hspi_mmap_close();
-    if (rc != TIKU_HSPI_OK) {
-        return rc;
-    }
-    rc = hspi_cmd_run(cmd);
-    if (was_mapped) {
-        tiku_hspi_err_t reopen = hspi_mmap_open();
-        if (reopen != TIKU_HSPI_OK) {
-            rc = reopen;
+    if (rc == TIKU_HSPI_OK) {
+        rc = hspi_cmd_run(cmd);
+        if (was_mapped) {
+            tiku_hspi_err_t reopen = hspi_mmap_open();
+            if (reopen != TIKU_HSPI_OK) {
+                rc = reopen;
+            }
         }
+    }
+
+    hspi_resume();
+    if (hspi_mpu_on) {
+        hspi_irq_restore(primask);
     }
     return rc;
 }
@@ -402,10 +495,8 @@ static int hspi_xspim_ok(void) {
            (m & STM32N6_XSPIM_CR_CSSEL_OVR_O1) == 0UL;
 }
 
-tiku_hspi_err_t tiku_hspi_init(void) {
-    if (hspi_ready) {
-        return TIKU_HSPI_OK;
-    }
+/** @brief Controller, pads and device bring-up; leaves the window open. */
+static tiku_hspi_err_t hspi_init_hw(void) {
     if (!hspi_clock_ok()) {
         return TIKU_HSPI_ERR_STATE;
     }
@@ -446,7 +537,7 @@ tiku_hspi_err_t tiku_hspi_init(void) {
     TIKU_REG32(STM32N6_XSPI1_CR)   = 0UL;            /* NCS1, configure disabled */
     TIKU_REG32(STM32N6_XSPI1_DCR1) =
         STM32N6_XSPI_DCR1_MTYP_APMEM16 |
-        STM32N6_XSPI_DCR1_DEVSIZE_32MB |
+        HSPI_DEVSIZE |
         ((HSPI_CSHT_CYCLES - 1UL) << STM32N6_XSPI_DCR1_CSHT_POS);
     TIKU_REG32(STM32N6_XSPI1_DCR2) = STM32N6_XSPI_DCR2_PRESCALER(0U);
     TIKU_REG32(STM32N6_XSPI1_DCR3) =
@@ -514,6 +605,58 @@ tiku_hspi_err_t tiku_hspi_init(void) {
     return rc;
 }
 
+tiku_hspi_err_t tiku_hspi_init(void) {
+    if (hspi_ready) {
+        return TIKU_HSPI_OK;
+    }
+    tiku_hspi_err_t rc = hspi_init_hw();
+
+    /* Any line the default (write-through) map cached from the aperture
+     * goes before the attributes change. */
+    uint32_t primask = hspi_irq_off();
+    tiku_stm32n6_dcache_clean_all();
+    hspi_cache = (rc == TIKU_HSPI_OK) ? TIKU_HSPI_CACHE_WB
+                                      : TIKU_HSPI_CACHE_OFF;
+    /* The rest of the XSPI1 aperture has no device behind it, and a read
+     * past DEVSIZE can wedge the controller (see HSPI_DEVSIZE).  Device
+     * memory there keeps the core's prefetcher and speculation out. */
+    int guard = tiku_stm32n6_mpu_region_set(TIKU_MPU_REGION_HSPI_GUARD,
+                                            HSPI_GUARD_BASE, HSPI_GUARD_LIMIT,
+                                            TIKU_MPU_ATTR_DEVICE, 1);
+    if (guard != 0 || hspi_region(hspi_cache_attr(hspi_cache)) != 0) {
+        /* No MPU region to give it: the window cannot be made safe. */
+        hspi_ready = 0U;
+        rc = TIKU_HSPI_ERR_STATE;
+    } else {
+        tiku_stm32n6_mpu_enable();
+        hspi_mpu_on = 1U;
+    }
+    hspi_irq_restore(primask);
+    return rc;
+}
+
+tiku_hspi_err_t tiku_hspi_cache_set(tiku_hspi_cache_t mode) {
+    if (mode != TIKU_HSPI_CACHE_WB && mode != TIKU_HSPI_CACHE_WT &&
+        mode != TIKU_HSPI_CACHE_OFF) {
+        return TIKU_HSPI_ERR_ARG;
+    }
+    if (!hspi_ready || !hspi_mpu_on) {
+        return TIKU_HSPI_ERR_STATE;
+    }
+    uint32_t primask = hspi_irq_off();
+    tiku_stm32n6_dcache_clean_all();
+    hspi_cache = mode;
+    /* A window that is down keeps Device until mmap_enable reopens it. */
+    (void)hspi_region(hspi_mmap ? hspi_cache_attr(mode)
+                                : TIKU_MPU_ATTR_DEVICE);
+    hspi_irq_restore(primask);
+    return TIKU_HSPI_OK;
+}
+
+tiku_hspi_cache_t tiku_hspi_cache_get(void) {
+    return hspi_cache;
+}
+
 tiku_hspi_err_t tiku_hspi_read_id(tiku_hspi_id_t *out) {
     if (out == NULL) {
         return TIKU_HSPI_ERR_ARG;
@@ -561,10 +704,9 @@ tiku_hspi_err_t tiku_hspi_read(uint32_t addr, void *buf, uint32_t len) {
         return rc;
     }
     const void *src = (const void *)(uintptr_t)(TIKU_HSPI_MMAP_BASE + addr);
-    /* Clean first: invalidate drops whole lines, and an edge line may hold a
-     * direct-pointer user's dirty data once the region is write-back (H3). */
-    tiku_stm32n6_dcache_clean(src, len);
-    tiku_stm32n6_dcache_invalidate(src, len);
+    /* Clean and invalidate in one pass: a plain invalidate drops whole lines,
+     * and an edge line may hold a direct-pointer user's dirty data. */
+    tiku_stm32n6_dcache_clean_invalidate(src, len);
     memcpy(buf, src, len);
     return TIKU_HSPI_OK;
 }
@@ -583,8 +725,7 @@ tiku_hspi_err_t tiku_hspi_write(uint32_t addr, const void *buf, uint32_t len) {
     void *dst = (void *)(uintptr_t)(TIKU_HSPI_MMAP_BASE + addr);
     memcpy(dst, buf, len);
     __asm__ volatile ("dsb" ::: "memory");
-    /* A no-op while the window is write-through; pushes dirty lines out to
-     * the PSRAM, where DMA masters read, once it is write-back. */
+    /* Push the write-back lines out to the PSRAM, where DMA masters read. */
     tiku_stm32n6_dcache_clean(dst, len);
     __asm__ volatile ("dsb" ::: "memory");
     return TIKU_HSPI_OK;
@@ -594,11 +735,25 @@ tiku_hspi_err_t tiku_hspi_mmap_enable(void) {
     if (!hspi_ready) {
         return TIKU_HSPI_ERR_STATE;
     }
-    return hspi_mmap_open();
+    if (hspi_mmap) {
+        return TIKU_HSPI_OK;
+    }
+    tiku_hspi_err_t rc = hspi_mmap_open();
+    hspi_resume();
+    return rc;
 }
 
 tiku_hspi_err_t tiku_hspi_mmap_disable(void) {
-    return hspi_mmap_close();
+    if (!hspi_mmap) {
+        return TIKU_HSPI_OK;
+    }
+    uint32_t primask = hspi_mpu_on ? hspi_irq_off() : 0U;
+    hspi_quiesce();
+    tiku_hspi_err_t rc = hspi_mmap_close();
+    if (hspi_mpu_on) {
+        hspi_irq_restore(primask);
+    }
+    return rc;
 }
 
 tiku_hspi_err_t tiku_hspi_attach(void) {

@@ -45,6 +45,13 @@ typedef enum {
     TIKU_HSPI_ERR_STATE,    /**< called before a successful init           */
 } tiku_hspi_err_t;
 
+/** @brief How the CPU caches the window (MPU region TIKU_MPU_REGION_HSPI). */
+typedef enum {
+    TIKU_HSPI_CACHE_WB = 0, /**< write-back, R/W allocate: after a good init */
+    TIKU_HSPI_CACHE_WT,     /**< write-through, read allocate               */
+    TIKU_HSPI_CACHE_OFF,    /**< Device: uncached, no speculation           */
+} tiku_hspi_cache_t;
+
 /** @brief Identity read from the device's mode registers. */
 typedef struct {
     uint8_t vendor;     /**< MR1[4:0], TIKU_HSPI_VENDOR_APMEMORY expected */
@@ -93,6 +100,12 @@ _Static_assert(TIKU_HSPI_TIER_ADDR < TIKU_HSPI_SIZE_BYTES,
  * must have set them up first.  Idempotent: once ready, returns
  * TIKU_HSPI_OK without touching the hardware.
  *
+ * Enables the MPU (PRIVDEFENA: the rest of the map is unchanged) with region
+ * TIKU_MPU_REGION_HSPI over the 32 MB window, execute-never: write-back on
+ * success, Device on failure, so a dead aperture is never speculated into.
+ * Region TIKU_MPU_REGION_HSPI_GUARD makes the rest of the XSPI1 aperture
+ * (0x92000000-0x9FFFFFFF) Device, execute-never.
+ *
  * @return TIKU_HSPI_OK; TIKU_HSPI_ERR_STATE when IC3 or the I/O manager is not
  *         as the NOR driver leaves them; TIKU_HSPI_ERR_TIMEOUT or
  *         TIKU_HSPI_ERR_ID with the driver left unusable
@@ -137,12 +150,12 @@ tiku_hspi_err_t tiku_hspi_reg_write(uint8_t mr, uint8_t val);
 
 /*
  * Cache rules for direct-pointer users of the window (TIKU_HSPI_MMAP_BASE +
- * offset), as for AXISRAM: clean the D-cache over a buffer after the CPU
- * writes it and before a DMA master reads it; invalidate it after a DMA
- * master writes and before the CPU reads.  The window is write-through
- * cacheable under the default memory map until the MPU region (H3) makes it
- * write-back; the rules hold for both.  tiku_hspi_read()/tiku_hspi_write() do
- * this themselves.  Mapped accesses report failures as bus faults, not return
+ * offset), as for AXISRAM.  The window is write-back, so these are required,
+ * not advisory: clean the D-cache over a buffer after the CPU writes it and
+ * before a DMA master reads it; invalidate it after a DMA master writes and
+ * before the CPU reads (clean-and-invalidate when the buffer's edges share
+ * lines with other data).  tiku_hspi_read()/tiku_hspi_write() do this
+ * themselves.  Mapped accesses report failures as bus faults, not return
  * codes.
  */
 
@@ -186,11 +199,31 @@ tiku_hspi_err_t tiku_hspi_mmap_enable(void);
 /**
  * @brief Take the window down.
  *
- * @return TIKU_HSPI_OK
+ * Cleans the whole D-cache and makes the region Device first, with interrupts
+ * masked, so no write-back line or speculative read reaches the controller
+ * outside mapped mode.  tiku_hspi_mmap_enable() restores the cache mode.
+ *
+ * @return TIKU_HSPI_OK, or TIKU_HSPI_ERR_TIMEOUT
  * @note Stop every DMA master using the PSRAM first (LTDC layers, DCMIPP
- *       pipes): their accesses stall while the window is down.
+ *       pipes): their accesses stall while the window is down.  CPU code
+ *       must not touch the window until it is reopened.
  */
 tiku_hspi_err_t tiku_hspi_mmap_disable(void);
+
+/**
+ * @brief Change how the CPU caches the window (bring-up and tests).
+ *
+ * Cleans and invalidates the whole D-cache with interrupts masked, then
+ * reprograms the region.  Init leaves TIKU_HSPI_CACHE_WB.
+ *
+ * @param mode  TIKU_HSPI_CACHE_WB, _WT or _OFF
+ * @return TIKU_HSPI_OK, TIKU_HSPI_ERR_ARG, or TIKU_HSPI_ERR_STATE before a
+ *         successful init
+ */
+tiku_hspi_err_t tiku_hspi_cache_set(tiku_hspi_cache_t mode);
+
+/** @brief Cache mode the open window has. @return The mode */
+tiku_hspi_cache_t tiku_hspi_cache_get(void);
 
 /**
  * @brief Boot entry: init, then attach the tier region as TIKU_MEM_PSRAM.

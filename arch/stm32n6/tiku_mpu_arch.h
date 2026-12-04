@@ -5,10 +5,14 @@
  *
  * Authors: Ambuj Varshney <ambuj@tiku-os.org>
  *
- * tiku_mpu_arch.h - STM32N6 memory-protection stub.
+ * tiku_mpu_arch.h - STM32N6 memory protection.
  *
- * This port programs no region of the Cortex-M55's PMSAv8 MPU: the calls
- * report a disabled MPU and keep the segment access mask in a variable.
+ * The generic segment API below stays a stub: it reports a disabled MPU and
+ * keeps the segment access mask in a variable.  The tiku_stm32n6_mpu_*()
+ * calls program the Cortex-M55's PMSAv8 MPU for memory attributes, today the
+ * external PSRAM window (tiku_hspi_arch).  Everything runs privileged, and
+ * the MPU is enabled with PRIVDEFENA, so addresses outside a programmed
+ * region keep the default memory map.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -17,6 +21,53 @@
 #define TIKU_STM32N6_MPU_ARCH_H_
 
 #include <stdint.h>
+
+/* Region numbers, allocated here so drivers cannot collide. */
+#define TIKU_MPU_REGION_HSPI        0U
+#define TIKU_MPU_REGION_HSPI_GUARD  1U  /**< XSPI1 aperture past the PSRAM */
+
+/* Memory attributes, as MAIR0 indices.  MAIR0 is a fixed table written by
+ * tiku_stm32n6_mpu_region_set(). */
+#define TIKU_MPU_ATTR_WB            0U  /**< Normal, write-back, R/W allocate */
+#define TIKU_MPU_ATTR_WT            1U  /**< Normal, write-through, R allocate */
+#define TIKU_MPU_ATTR_DEVICE        2U  /**< Device-nGnRnE: no cache, no speculation */
+#define TIKU_MPU_ATTR_NC            3U  /**< Normal, non-cacheable */
+
+/**
+ * @brief Program one region: non-shareable, privileged read-write.
+ *
+ * Shareable Normal memory can turn caching off on some Cortex-M cores, so
+ * regions are non-shareable; there is one core.  Does not enable the MPU.
+ *
+ * @param region  Region number, below the MPU's DREGION
+ * @param base    First byte, 32-byte aligned
+ * @param limit   Last byte; its low five bits are ignored (32-byte granule)
+ * @param attr    TIKU_MPU_ATTR_* index
+ * @param xn      Non-zero for execute-never
+ * @return 0, or -1 for a region the MPU does not have or a bad argument
+ */
+int  tiku_stm32n6_mpu_region_set(uint8_t region, uint32_t base, uint32_t limit,
+                                 uint8_t attr, int xn);
+
+/**
+ * @brief Read back a region's RBAR and RLAR.
+ *
+ * @return 0, or -1 for a region the MPU does not have
+ */
+int  tiku_stm32n6_mpu_region_get(uint8_t region, uint32_t *rbar,
+                                 uint32_t *rlar);
+
+/** @brief Disable one region. @return 0, or -1 */
+int  tiku_stm32n6_mpu_region_clear(uint8_t region);
+
+/**
+ * @brief Enable the MPU with PRIVDEFENA (default map behind the regions);
+ *        HFNMIENA stays off.  Idempotent.
+ */
+void tiku_stm32n6_mpu_enable(void);
+
+/** @brief Number of regions the MPU implements (MPU_TYPE.DREGION). */
+uint32_t tiku_stm32n6_mpu_regions(void);
 
 /** @brief Segment access mask tiku_mpu_arch_get_sam() returns until set. */
 #define TIKU_MPU_DEFAULT_SAM    0x0555U

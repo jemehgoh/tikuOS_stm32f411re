@@ -1165,6 +1165,7 @@
 
 #define STM32N6_XSPI_CR_EN          (1UL << 0)
 #define STM32N6_XSPI_CR_ABORT       (1UL << 1)
+#define STM32N6_XSPI_CR_TCEN        (1UL << 3)  /* memory-mapped CS timeout */
 #define STM32N6_XSPI_CR_FTHRES_POS  8U
 #define STM32N6_XSPI_CR_CSSEL       (1UL << 24)
 #define STM32N6_XSPI_CR_FMODE_POS   28U
@@ -1271,6 +1272,7 @@
 #define STM32N6_XSPI1_CCR           (STM32N6_XSPI1_BASE + 0x100U)
 #define STM32N6_XSPI1_TCR           (STM32N6_XSPI1_BASE + 0x108U)
 #define STM32N6_XSPI1_IR            (STM32N6_XSPI1_BASE + 0x110U)
+#define STM32N6_XSPI1_LPTR          (STM32N6_XSPI1_BASE + 0x130U)
 #define STM32N6_XSPI1_WCCR          (STM32N6_XSPI1_BASE + 0x180U)
 #define STM32N6_XSPI1_WTCR          (STM32N6_XSPI1_BASE + 0x188U)
 #define STM32N6_XSPI1_WIR           (STM32N6_XSPI1_BASE + 0x190U)
@@ -1318,9 +1320,33 @@
 #define STM32N6_SCB_ICIALLU         0xE000EF50UL   /* invalidate whole I$   */
 #define STM32N6_SCB_DCISW           0xE000EF60UL   /* invalidate by set/way */
 #define STM32N6_SCB_DCCISW          0xE000EF74UL   /* clean+inval by set/way */
+#define STM32N6_SCB_DCCIMVAC        0xE000EF70UL   /* clean+inval by address */
 #define STM32N6_SCB_CSSELR          0xE000ED84UL   /* cache size selection  */
 #define STM32N6_SCB_CCSIDR          0xE000ED80UL   /* selected cache's size */
 #define STM32N6_CACHE_LINE          32UL
+
+/* PMSAv8 MPU.  The image runs secure, so these addresses reach MPU_S.
+ * Regions are [BASE, LIMIT | 0x1F], 32-byte granular; MAIR0 holds the
+ * memory attributes regions select by index. */
+#define STM32N6_MPU_TYPE            0xE000ED90UL
+#define STM32N6_MPU_TYPE_DREGION_POS 8U
+#define STM32N6_MPU_TYPE_DREGION_MSK (0xFFUL << STM32N6_MPU_TYPE_DREGION_POS)
+#define STM32N6_MPU_CTRL            0xE000ED94UL
+#define STM32N6_MPU_CTRL_ENABLE     (1UL << 0)
+#define STM32N6_MPU_CTRL_HFNMIENA   (1UL << 1)
+#define STM32N6_MPU_CTRL_PRIVDEFENA (1UL << 2)
+#define STM32N6_MPU_RNR             0xE000ED98UL
+#define STM32N6_MPU_RBAR            0xE000ED9CUL
+#define STM32N6_MPU_RBAR_BASE_MSK   0xFFFFFFE0UL
+#define STM32N6_MPU_RBAR_SH_POS     3U          /* 00: non-shareable */
+#define STM32N6_MPU_RBAR_AP_POS     1U          /* 00: RW privileged only */
+#define STM32N6_MPU_RBAR_XN         (1UL << 0)
+#define STM32N6_MPU_RLAR            0xE000EDA0UL
+#define STM32N6_MPU_RLAR_LIMIT_MSK  0xFFFFFFE0UL
+#define STM32N6_MPU_RLAR_ATTR_POS   1U
+#define STM32N6_MPU_RLAR_ATTR_MSK   (0x7UL << STM32N6_MPU_RLAR_ATTR_POS)
+#define STM32N6_MPU_RLAR_EN         (1UL << 0)
+#define STM32N6_MPU_MAIR0           0xE000EDC0UL
 
 /* Fault status and reset control. */
 #define STM32N6_SCB_CFSR            0xE000ED28UL   /* configurable fault st */

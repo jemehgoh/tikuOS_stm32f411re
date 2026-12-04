@@ -60,6 +60,25 @@ void tiku_stm32n6_dcache_clean(const void *addr, size_t len);
 void tiku_stm32n6_dcache_invalidate(const void *addr, size_t len);
 
 /**
+ * @brief Write a range's dirty lines back, then drop them.
+ *
+ * No-op while the D-cache is off.  Unlike tiku_stm32n6_dcache_invalidate(),
+ * nothing sharing the first or last line is lost.
+ *
+ * @param addr  Range start; rounded down to a line
+ * @param len   Range length in bytes
+ */
+void tiku_stm32n6_dcache_clean_invalidate(const void *addr, size_t len);
+
+/**
+ * @brief Write back and drop every line of the data cache (set/way).
+ *
+ * No-op while the D-cache is off.  Mask interrupts around it when the caller
+ * needs no line dirtied afterwards.
+ */
+void tiku_stm32n6_dcache_clean_all(void);
+
+/**
  * @brief Invalidate the whole instruction cache.
  *
  * For code that changed under the cache, such as a loaded module.  No-op
