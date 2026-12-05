@@ -43,6 +43,7 @@ typedef enum {
     TIKU_HSPI_ERR_TIMEOUT,  /**< a wait timed out or a transfer failed     */
     TIKU_HSPI_ERR_ID,       /**< the device answered with a wrong identity */
     TIKU_HSPI_ERR_STATE,    /**< called before a successful init           */
+    TIKU_HSPI_ERR_TIER,     /**< ready, but the tier allocator refused it  */
 } tiku_hspi_err_t;
 
 /** @brief How the CPU caches the window (MPU region TIKU_MPU_REGION_HSPI). */
@@ -228,19 +229,34 @@ tiku_hspi_cache_t tiku_hspi_cache_get(void);
 /**
  * @brief Boot entry: init, then attach the tier region as TIKU_MEM_PSRAM.
  *
- * Non-fatal for the boot: on failure the tier stays detached and
- * tiku_hspi_boot_status() reports why.
+ * The boot calls this from tiku_boot_init_memory() when the board sets
+ * TIKU_BOARD_HSPI_TIER.  Non-fatal for the boot: on failure the tier stays
+ * detached and tiku_hspi_boot_status() reports why.  Idempotent: with the
+ * tier already attached over TIKU_HSPI_TIER_ADDR/TIKU_HSPI_TIER_BYTES it
+ * returns TIKU_HSPI_OK.  After tiku_tier_detach_psram() it attaches again.
  *
- * @return TIKU_HSPI_OK, or the first error
+ * @return TIKU_HSPI_OK; an init error; or TIKU_HSPI_ERR_TIER when the tier
+ *         allocator refused the range (the driver itself stays ready)
  */
 tiku_hspi_err_t tiku_hspi_attach(void);
 
 /**
- * @brief Report the result of the boot-time attach.
+ * @brief Report the result of the last tiku_hspi_attach().
  *
- * @return TIKU_HSPI_OK, or the error tiku_hspi_attach() returned
+ * @return TIKU_HSPI_OK, the error tiku_hspi_attach() returned, or
+ *         TIKU_HSPI_ERR_STATE when it never ran
  */
 tiku_hspi_err_t tiku_hspi_boot_status(void);
+
+/**
+ * @brief Report whether TIKU_MEM_PSRAM is attached over this driver's tier
+ *        region right now.
+ *
+ * Asks the tier allocator, so a later tiku_tier_detach_psram() shows here.
+ *
+ * @return 1 when attached over TIKU_HSPI_TIER_ADDR, else 0
+ */
+int tiku_hspi_tier_attached(void);
 
 /**
  * @brief Report the clock the PSRAM is being driven at.

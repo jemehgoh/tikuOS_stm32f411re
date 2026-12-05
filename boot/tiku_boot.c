@@ -24,6 +24,14 @@
 #if defined(TIKU_HAS_NPU) && TIKU_HAS_NPU
 #include <arch/stm32n6/tiku_npu_mem.h>
 #endif
+#include <arch/stm32n6/tiku_device_select.h>
+/* The DK's XSPI1 PSRAM joins the tier allocator at boot (H5) when the driver
+ * is built and the board asks for the tier. */
+#if (TIKU_DRV_HSPI_ENABLE + 0) && (TIKU_BOARD_HSPI_TIER + 0)
+#define TIKU_BOOT_HSPI_TIER 1
+#include <arch/stm32n6/tiku_hspi_arch.h>
+#include <hal/tiku_printf_hal.h>
+#endif
 #elif defined(PLATFORM_ESP32C61)
 #include <arch/esp32c61/tiku_flash_arch.h>
 #include <arch/esp32c61/tiku_psram_arch.h>
@@ -256,6 +264,12 @@ tiku_boot_init_memory(void)
             return TIKU_BOOT_ERROR;
         }
 #endif
+#if defined(TIKU_BOOT_HSPI_TIER)
+        /* After the NPU reservation, so nothing SRAM-bound can land in PSRAM
+         * first.  Non-fatal: a board without a working PSRAM still boots,
+         * without the tier; the console reports it once it is up. */
+        (void)tiku_hspi_attach();
+#endif
     }
 #endif
 
@@ -272,6 +286,17 @@ tiku_boot_init_peripherals(void)
     /* The UART starts first, so a UART console carries the output of the
      * rest of boot.  The GPIO unlock in tiku_boot_init_cpu() has run. */
     tiku_uart_init();
+
+#if defined(TIKU_BOOT_HSPI_TIER)
+    /* The attach ran in the memory stage, before the console was up. */
+    if (tiku_hspi_tier_attached()) {
+        TIKU_PRINTF("hspi: rc=%d tier=%lu KB\n", (int)tiku_hspi_boot_status(),
+                    (unsigned long)(TIKU_HSPI_TIER_BYTES / 1024UL));
+    } else {
+        TIKU_PRINTF("hspi: rc=%d tier=absent\n",
+                    (int)tiku_hspi_boot_status());
+    }
+#endif
 
 #if defined(PLATFORM_STM32N6) && defined(TIKU_N6_SRAM_PROBE)
     /* The probe prints as it walks the SRAM banks, so it runs after the

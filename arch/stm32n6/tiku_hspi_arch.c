@@ -11,8 +11,9 @@
  * window.  H2: tiku_hspi_read()/tiku_hspi_write() through the window.  H3: a
  * successful init makes the window write-back cacheable with MPU region
  * TIKU_MPU_REGION_HSPI (execute-never); a failed one makes it Device, so the
- * CPU never speculates into a dead aperture.  tiku_hspi_attach() only runs
- * the init until the tier attach lands in H5.
+ * CPU never speculates into a dead aperture.  H5: tiku_hspi_attach(), called
+ * at boot, also hands the tier region to the tier allocator as
+ * TIKU_MEM_PSRAM.
  *
  * Write-back means dirty PSRAM lines can sit in the D-cache.  Whenever the
  * window goes down (indirect mode-register commands, mmap_disable), the
@@ -48,6 +49,7 @@
 #include "tiku_gpio_arch.h"
 #include "tiku_mpu_arch.h"
 #include "tiku_stm32n6_regs.h"
+#include "kernel/memory/tiku_mem.h"
 
 /* IC3 as tiku_ospi_arch.c leaves it: PLL1 (1200 MHz) / 24 = 50 MHz. */
 #define HSPI_IC_INDEX           3U
@@ -756,9 +758,30 @@ tiku_hspi_err_t tiku_hspi_mmap_disable(void) {
     return rc;
 }
 
+int tiku_hspi_tier_attached(void) {
+    const uint8_t *base = NULL;
+    tiku_mem_stats_t st;
+
+    if (tiku_tier_span_stats(TIKU_MEM_PSRAM, 0U, &base, &st) != TIKU_MEM_OK) {
+        return 0;
+    }
+    return (base == (const uint8_t *)(TIKU_HSPI_MMAP_BASE + TIKU_HSPI_TIER_ADDR)
+            && st.total_bytes == (tiku_mem_arch_size_t)TIKU_HSPI_TIER_BYTES)
+           ? 1 : 0;
+}
+
 tiku_hspi_err_t tiku_hspi_attach(void) {
-    hspi_boot_rc = tiku_hspi_init();    /* the tier attach lands in H5 */
-    return hspi_boot_rc;
+    tiku_hspi_err_t rc = tiku_hspi_init();
+
+    if (rc == TIKU_HSPI_OK && !tiku_hspi_tier_attached()) {
+        if (tiku_tier_attach_psram(
+                (void *)(TIKU_HSPI_MMAP_BASE + TIKU_HSPI_TIER_ADDR),
+                (tiku_mem_arch_size_t)TIKU_HSPI_TIER_BYTES) != TIKU_MEM_OK) {
+            rc = TIKU_HSPI_ERR_TIER;
+        }
+    }
+    hspi_boot_rc = rc;
+    return rc;
 }
 
 tiku_hspi_err_t tiku_hspi_boot_status(void) {

@@ -324,11 +324,13 @@ tiku_shell_cmd_free(uint8_t argc, const char *argv[])
     SHELL_PRINTF("  free now    " SH_BOLD "%5lu" SH_RST "\n",
                  (unsigned long)(fram_total > fram_used ? fram_total - fram_used : 0));
 
-#if (TIKU_DRV_PSRAM_ENABLE + 0)
+#if (TIKU_DRV_PSRAM_ENABLE + 0) || \
+    ((TIKU_DRV_HSPI_ENABLE + 0) && (TIKU_BOARD_HSPI_TIER + 0))
     /*
-     * PSRAM is a late-attach tier: absent at boot, attached by `power psram
-     * up` and detached by `down`.  It prints only while attached;
-     * tiku_tier_stats() fails while it is detached.
+     * PSRAM is a late-attach tier.  With the PSRAM driver it is absent at
+     * boot, attached by `power psram up` and detached by `down`; on the
+     * STM32N6570-DK the hspi driver attaches it at boot.  It prints only
+     * while attached; tiku_tier_stats() fails while it is detached.
      */
     {
         tiku_mem_stats_t ps_tier;

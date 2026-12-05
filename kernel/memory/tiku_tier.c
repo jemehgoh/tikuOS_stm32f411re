@@ -397,6 +397,24 @@ tiku_mem_err_t tiku_tier_span_space(tiku_mem_tier_t tier, uint8_t index,
 /* PSRAM TIER (ATTACHED AT RUN TIME)                                         */
 /*---------------------------------------------------------------------------*/
 
+/* The attached PSRAM span, kept outside tier_state so a reset can re-wire it:
+ * the driver still has the memory mapped, and only a detach (power-down)
+ * takes it away. */
+static uint8_t *psram_attached_base;
+static tiku_mem_arch_size_t psram_attached_size;
+
+/** @brief Wire the PSRAM tier to a span as empty: no records, no counts. */
+static void psram_wire(uint8_t *base, tiku_mem_arch_size_t size)
+{
+    tier_state[TIKU_MEM_PSRAM].buf         = base;
+    tier_state[TIKU_MEM_PSRAM].capacity    = size;
+    tier_state[TIKU_MEM_PSRAM].used        = 0;
+    tier_state[TIKU_MEM_PSRAM].peak        = 0;
+    tier_state[TIKU_MEM_PSRAM].alloc_count = 0;
+    tier_state[TIKU_MEM_PSRAM].fail_count  = 0;
+    tier_state[TIKU_MEM_PSRAM].initialized = 1;
+}
+
 tiku_mem_err_t tiku_tier_attach_psram(void *base, tiku_mem_arch_size_t size)
 {
     unsigned tier;
@@ -421,13 +439,9 @@ tiku_mem_err_t tiku_tier_attach_psram(void *base, tiku_mem_arch_size_t size)
                  (a < b && b - a < size))) return TIKU_MEM_ERR_INVALID;
         }
     }
-    tier_state[TIKU_MEM_PSRAM].buf         = (uint8_t *)base;
-    tier_state[TIKU_MEM_PSRAM].capacity    = size;
-    tier_state[TIKU_MEM_PSRAM].used      = 0;
-    tier_state[TIKU_MEM_PSRAM].peak        = 0;
-    tier_state[TIKU_MEM_PSRAM].alloc_count = 0;
-    tier_state[TIKU_MEM_PSRAM].fail_count  = 0;
-    tier_state[TIKU_MEM_PSRAM].initialized = 1;
+    psram_wire((uint8_t *)base, size);
+    psram_attached_base = (uint8_t *)base;
+    psram_attached_size = size;
     return TIKU_MEM_OK;
 }
 
@@ -439,7 +453,9 @@ tiku_mem_err_t tiku_tier_detach_psram(int force)
     if (force) tiku_reclaim_detached(TIKU_MEM_PSRAM, 0);
 #endif
     if (!tier_state[TIKU_MEM_PSRAM].initialized) {
-        return TIKU_MEM_OK;            /* already gone: idempotent */
+        psram_attached_base = NULL;    /* already gone: idempotent */
+        psram_attached_size = 0;
+        return TIKU_MEM_OK;
     }
     if ((tier_state[TIKU_MEM_PSRAM].used != 0u) && !force) {
         return TIKU_MEM_ERR_BUSY;      /* live reservations on the span */
@@ -449,6 +465,8 @@ tiku_mem_err_t tiku_tier_detach_psram(int force)
     tier_state[TIKU_MEM_PSRAM].buf         = NULL;
     tier_state[TIKU_MEM_PSRAM].capacity    = 0;
     tier_state[TIKU_MEM_PSRAM].used      = 0;
+    psram_attached_base = NULL;
+    psram_attached_size = 0;
     return TIKU_MEM_OK;
 }
 
@@ -469,8 +487,12 @@ static void tier_wire_all(void)
     records_invalidate(NULL);
     memset(tier_state, 0, sizeof tier_state);
 
-    /* PSRAM is not wired here: tiku_tier_attach_psram() attaches it later,
-     * and a reset drops any attachment. */
+    /* PSRAM arrives later through tiku_tier_attach_psram().  A reset keeps an
+     * attachment, rewound to empty: the driver still has the memory mapped,
+     * and only tiku_tier_detach_psram() gives it up. */
+    if (psram_attached_base != NULL) {
+        psram_wire(psram_attached_base, psram_attached_size);
+    }
     tier_state[TIKU_MEM_SRAM].buf         = TIER_SRAM_BUF;
     tier_state[TIKU_MEM_SRAM].capacity    = TIER_SRAM_CAP;
     tier_state[TIKU_MEM_SRAM].initialized = 1;
