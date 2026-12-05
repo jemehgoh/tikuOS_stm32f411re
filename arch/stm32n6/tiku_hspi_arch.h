@@ -107,6 +107,9 @@ _Static_assert(TIKU_HSPI_TIER_ADDR < TIKU_HSPI_SIZE_BYTES,
  * Region TIKU_MPU_REGION_HSPI_GUARD makes the rest of the XSPI1 aperture
  * (0x92000000-0x9FFFFFFF) Device, execute-never.
  *
+ * A failed init can be retried.  Test builds can force a failure with
+ * TIKU_HSPI_FAULT_INJECT: 1 identity, 2 timeout, 3 clock precondition.
+ *
  * @return TIKU_HSPI_OK; TIKU_HSPI_ERR_STATE when IC3 or the I/O manager is not
  *         as the NOR driver leaves them; TIKU_HSPI_ERR_TIMEOUT or
  *         TIKU_HSPI_ERR_ID with the driver left unusable

@@ -13,7 +13,9 @@
  * TIKU_MPU_REGION_HSPI (execute-never); a failed one makes it Device, so the
  * CPU never speculates into a dead aperture.  H5: tiku_hspi_attach(), called
  * at boot, also hands the tier region to the tier allocator as
- * TIKU_MEM_PSRAM.
+ * TIKU_MEM_PSRAM.  H6: TIKU_HSPI_FAULT_INJECT (test builds only) forces each
+ * kind of init failure, to prove the boot survives with the tier absent and
+ * the window Device.
  *
  * Write-back means dirty PSRAM lines can sit in the D-cache.  Whenever the
  * window goes down (indirect mode-register commands, mmap_disable), the
@@ -93,6 +95,18 @@
 #define HSPI_DBG(...)           TIKU_PRINTF(__VA_ARGS__)
 #else
 #define HSPI_DBG(...)           do { } while (0)
+#endif
+
+/* Test-only fault injection (H6), set through the dk_hspi_fail test:
+ *   1  identity mismatch after the real mode-register traffic (ERR_ID)
+ *   2  VDDIO2 wait polls for the wrong level and times out (ERR_TIMEOUT)
+ *   3  clock precondition fails before any register write (ERR_STATE)
+ * 0, the default, compiles none of it. */
+#ifndef TIKU_HSPI_FAULT_INJECT
+#define TIKU_HSPI_FAULT_INJECT  0
+#endif
+#if (TIKU_HSPI_FAULT_INJECT < 0) || (TIKU_HSPI_FAULT_INJECT > 3)
+#error "TIKU_HSPI_FAULT_INJECT must be 0 (off), 1 (ID), 2 (timeout) or 3 (clock)"
 #endif
 
 #define MR0_VALUE               0x30U
@@ -502,6 +516,9 @@ static tiku_hspi_err_t hspi_init_hw(void) {
     if (!hspi_clock_ok()) {
         return TIKU_HSPI_ERR_STATE;
     }
+#if TIKU_HSPI_FAULT_INJECT == 3
+    return TIKU_HSPI_ERR_STATE;
+#endif
 
     uint32_t ccipr = TIKU_REG32(STM32N6_RCC_CCIPR6);
     ccipr &= ~STM32N6_CCIPR6_XSPI1SEL_MSK;
@@ -527,6 +544,14 @@ static tiku_hspi_err_t hspi_init_hw(void) {
                    HSPI_SPINS)) {
         return TIKU_HSPI_ERR_TIMEOUT;
     }
+#if TIKU_HSPI_FAULT_INJECT == 2
+    /* The rail is up now, so RDY never clears: a real timeout.  (Polling
+     * for 0 before the first wait would pass at once, before the rail.) */
+    if (!hspi_wait(STM32N6_PWR_SVMCR3, STM32N6_PWR_SVMCR3_VDDIO2RDY, 0,
+                   HSPI_SPINS)) {
+        return TIKU_HSPI_ERR_TIMEOUT;
+    }
+#endif
     TIKU_REG32(STM32N6_PWR_SVMCR3) |= STM32N6_PWR_SVMCR3_VDDIO2SV |
                                       STM32N6_PWR_SVMCR3_VDDIO2VRSEL;
 
@@ -581,6 +606,9 @@ static tiku_hspi_err_t hspi_init_hw(void) {
     if (rc != TIKU_HSPI_OK) {
         return rc;
     }
+#if TIKU_HSPI_FAULT_INJECT == 1
+    id.vendor ^= MR1_VENDOR_MSK;
+#endif
     if (id.vendor != TIKU_HSPI_VENDOR_APMEMORY ||
         id.density != TIKU_HSPI_DENSITY_256M) {
         return TIKU_HSPI_ERR_ID;
