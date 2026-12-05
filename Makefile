@@ -2084,13 +2084,25 @@ CFLAGS += -DLL_ATON_PLATFORM=LL_ATON_PLAT_STM32N6
 CFLAGS += -DLL_ATON_OSAL=LL_ATON_OSAL_USER_IMPL
 CFLAGS += -DLL_ATON_RT_MODE=LL_ATON_RT_ASYNC
 CFLAGS += -DLL_ATON_EB_DBG_INFO=1
-# ST's GCC relocatable-model contract uses r9 as the single PIC base for the
-# GOT.  Keep these options off the OS and startup objects: the generic compile
-# rule below applies CFLAGS to every source.  The vendored runtime is the code
-# that needs the PIC ABI; the adapter and board bring-up remain ordinary TikuOS
-# code and call into it with the startup-initialized r9 base.
+# The relocatable model is PIC code with r9 as its GOT base; r9 holds the
+# model's base while its code runs, and stays reserved in the OS.
+#
+# The host-side runtime is ordinary (absolute) code by default.  The model
+# calls back into it (LL_ATON_LIB_* operators, asserts, cache operations)
+# through wrappers that save and restore r9 but never load the host's base, so
+# a PIC host runtime reads every global through the model's GOT during those
+# callbacks.  ST's own model build links the PIC library; host firmware links
+# the plain one.  TIKU_NPU_HOST_PIC=1 restores the old PIC host build, whose
+# r9 base tiku_crt_early.c still initialises.
 CFLAGS += -ffixed-r9
+TIKU_NPU_HOST_PIC ?= 0
+ifeq ($(TIKU_NPU_HOST_PIC),1)
 TIKU_NPU_PIC_CFLAGS := -fpic -msingle-pic-base -mno-pic-data-is-text-relative
+TIKU_NPU_RUNTIME_LIB := NetworkRuntime1201_CM55_GCC_PIC.a
+else
+TIKU_NPU_PIC_CFLAGS :=
+TIKU_NPU_RUNTIME_LIB := NetworkRuntime1201_CM55_GCC.a
+endif
 TIKU_NPU_PIC_SRCS := \
     $(LL_ATON_ROOT_REL)/ll_aton.c \
     $(LL_ATON_ROOT_REL)/ll_aton_cipher.c \
@@ -2105,7 +2117,7 @@ CFLAGS += -I$(PROJ_DIR)/arch/stm32n6
 # Debian's ARM newlib provides int64_t but omits the internal marker that
 # enables the C99 PRI*64 format macros used by LL-ATON.
 CFLAGS += -D__int64_t_defined=1
-LDLIBS += $(PROJ_DIR)/third_party/st/edgeai/4.0.0/Middlewares/ST/AI/Lib/GCC/ARMCortexM55/NetworkRuntime1201_CM55_GCC_PIC.a
+LDLIBS += $(PROJ_DIR)/third_party/st/edgeai/4.0.0/Middlewares/ST/AI/Lib/GCC/ARMCortexM55/$(TIKU_NPU_RUNTIME_LIB)
 CFLAGS += -DTIKU_HAS_NPU=1
 # The current YOLO network_rel.bin is a 3.2 MiB combined image. It is deployed
 # to the reserved external-NOR raw model slot before the acceptance tests run; it is

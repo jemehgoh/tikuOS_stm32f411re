@@ -656,6 +656,7 @@ static int convert_tensor(const LL_Buffer_InfoTypeDef *src,
     dst->rank = (uint8_t)rank;
     dst->flags = 0u;
     dst->zero_point = 0;
+    dst->scale = (src->scale != NULL) ? src->scale[0] : 1.0f;
     for (uint16_t i = 0u; i < TIKU_NPU_MODEL_MAX_RANK; i++) {
         dst->shape[i] = (i < rank) ? src->mem_shape[i] : 0u;
         if (i < rank && dst->shape[i] == 0u) { 

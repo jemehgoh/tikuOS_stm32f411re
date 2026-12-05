@@ -42,6 +42,10 @@ MEMORY
 {
     SRAM   (rwx) : ORIGIN = 0x34180400, LENGTH = 0x3FC00
     AXISRAM (rw) : ORIGIN = 0x341C0000, LENGTH = 0x200000
+    /* AXISRAM1, below the ROM context page at 0x34100000.  Not part of the
+     * SRAM tier and not in the NPU window, so large DMA buffers placed here
+     * (.axisram1) coexist with the Neural-ART reservation. */
+    AXISRAM1 (rw) : ORIGIN = 0x34000000, LENGTH = 0x100000
 }
 
 __sram_start = ORIGIN(SRAM);
@@ -137,6 +141,17 @@ SECTIONS
         . = ALIGN(4);
         __uninit_end = .;
     } > SRAM
+
+    /* AXISRAM1 buffers (display frame, NN input).  NOLOAD, not zeroed:
+     * tiku_stm32n6_sram_init() powers the bank, and the owner initialises
+     * its contents. */
+    .axisram1 (NOLOAD) : ALIGN(64)
+    {
+        __axisram1_start = .;
+        *(.axisram1*)
+        . = ALIGN(4);
+        __axisram1_end = .;
+    } > AXISRAM1
 
     /* The AXI SRAM above __stack, past the image window the boot ROM loads.
      * NOLOAD: the ROM copies the image only.  tiku_stm32n6_sram_init() must

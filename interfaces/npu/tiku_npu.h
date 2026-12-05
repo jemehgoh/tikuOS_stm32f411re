@@ -84,6 +84,7 @@ typedef struct {
     uint16_t flags;                       /**< reserved for future metadata  */
     uint32_t shape[TIKU_NPU_MODEL_MAX_RANK];
     int32_t zero_point;                   /**< retained for integer IO metadata */
+    float scale;                          /**< quantisation scale (1.0 if none) */
 } tiku_npu_tensor_t;
 
 /** Caller-owned destination for tiku_npu_model_io(); no allocation involved. */
