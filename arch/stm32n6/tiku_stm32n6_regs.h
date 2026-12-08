@@ -42,6 +42,7 @@
 #define STM32N6_RCC_HSICFGR_DIV_MSK (3UL << STM32N6_RCC_HSICFGR_DIV_POS)
 #define STM32N6_RCC_AHB4ENR_GPIOE   (1UL << 4)
 #define STM32N6_RCC_AHB4ENR_GPIOG   (1UL << 6)
+#define STM32N6_RCC_AHB4ENR_CRC     (1UL << 19)   /* RCC_AHB4ENR_CRCEN */
 #define STM32N6_RCC_APB1_I2C1       (1UL << 21)
 #define STM32N6_RCC_APB1_I2C2       (1UL << 22)
 #define STM32N6_RCC_CCIPR4_I2C1SEL  (7UL << 0)
@@ -296,6 +297,34 @@
 #define STM32N6_USART_ISR_ORE       (1UL << 3)
 #define STM32N6_USART_ICR_ORECF     (1UL << 3)
 
+/* Secure alias of USART1 (ST's USART1_BASE_S).  The console keeps using the
+ * non-secure alias above; the serial harness, which sets USART1 secure in
+ * RIFSC so its DMA can issue secure transactions, uses this one. */
+#define STM32N6_USART1_BASE_S       0x52001000UL
+
+/* Receiver timeout: RTOR.RTO counts bit times after the last stop bit, and
+ * ISR.RTOF sets when it expires (CR2.RTOEN on). */
+#define STM32N6_USART_RTOR(b)       ((b) + 0x14U)
+#define STM32N6_USART_RTOR_RTO_MSK  0x00FFFFFFUL
+
+#define STM32N6_USART_CR1_RXFNEIE   (1UL << 5)    /* RXFNE (RXNE) interrupt */
+#define STM32N6_USART_CR1_RTOIE     (1UL << 26)
+#define STM32N6_USART_CR2_RTOEN     (1UL << 23)
+#define STM32N6_USART_CR3_EIE       (1UL << 0)    /* FE/NE/ORE interrupt */
+#define STM32N6_USART_CR3_DMAR      (1UL << 6)
+#define STM32N6_USART_CR3_DMAT      (1UL << 7)
+#define STM32N6_USART_CR3_DDRE      (1UL << 13)   /* DMA off on a rx error */
+#define STM32N6_USART_ISR_FE        (1UL << 1)
+#define STM32N6_USART_ISR_NE        (1UL << 2)
+#define STM32N6_USART_ISR_RXFNE     STM32N6_USART_ISR_RXNE  /* FIFO-mode name */
+#define STM32N6_USART_ISR_RTOF      (1UL << 11)
+#define STM32N6_USART_ICR_FECF      (1UL << 1)
+#define STM32N6_USART_ICR_NECF      (1UL << 2)
+#define STM32N6_USART_ICR_TCCF      (1UL << 6)
+#define STM32N6_USART_ICR_RTOCF     (1UL << 11)
+
+#define STM32N6_IRQ_USART1          159U
+
 /* Cortex-M NVIC. One ISER/ICER word per 32 IRQs. */
 #define STM32N6_NVIC_ISER(n)        (0xE000E100UL + ((n) * 4U))
 /* Armv8-M interrupt target: a set bit routes the IRQ to the non-secure state,
@@ -305,6 +334,10 @@
 #define STM32N6_NVIC_ICER(n)        (0xE000E180UL + ((n) * 4U))
 #define STM32N6_NVIC_ICPR(n)        (0xE000E280UL + ((n) * 4U))
 #define STM32N6_NVIC_IPR(irq)       (0xE000E400UL + (irq))
+/* The Cortex-M55 here implements the top 4 bits of each IPR byte
+ * (__NVIC_PRIO_BITS); STM32N6_NVIC_PRIO(p) is the byte for level p, 0..15. */
+#define STM32N6_NVIC_PRIO_BITS      4U
+#define STM32N6_NVIC_PRIO(p)        ((uint8_t)((p) << (8U - STM32N6_NVIC_PRIO_BITS)))
 
 /* Reset cause flags, latched across a reset until RMVF clears them. */
 #define STM32N6_RCC_RSR             (STM32N6_RCC_BASE + 0x034U)
@@ -412,6 +445,13 @@
 #define STM32N6_RIFSC_RISC_SECCFGR2   (STM32N6_RIFSC_BASE + 0x018U)
 #define STM32N6_RIFSC_RISC_PRIVCFGR2  (STM32N6_RIFSC_BASE + 0x038U)
 #define STM32N6_RIFSC_DCMIPP_BIT      (1UL << 29)
+/* USART1 is RISC register 0, bit 15; CRC is register 2, bit 3 (ST's
+ * RIF_RISC_PERIPH_INDEX_USART1 and _CRC).  Once secure, they answer only
+ * their secure aliases. */
+#define STM32N6_RIFSC_RISC_SECCFGR0   (STM32N6_RIFSC_BASE + 0x010U)
+#define STM32N6_RIFSC_RISC_PRIVCFGR0  (STM32N6_RIFSC_BASE + 0x030U)
+#define STM32N6_RIFSC_USART1_BIT      (1UL << 15)
+#define STM32N6_RIFSC_CRC_BIT         (1UL << 3)
 
 /* RISAF11 filters XSPI1 (external RAM; RISAF12 is XSPI2), secure view.  With
  * no region configured its default rule applies.  IASR.IAEF sets on a denied
@@ -475,7 +515,67 @@
 #define STM32N6_GPDMA_TR1_DDW_POS   16U
 #define STM32N6_GPDMA_TR2_SWREQ     (1UL << 9)
 #define STM32N6_GPDMA_MEMCPY_CH     0U
-#define STM32N6_IRQ_GPDMA1_CH0      68U   /* HPDMA1_CH0 */
+/* HPDMA1 channel n is IRQ 68 + n (HPDMA1_Channel0_IRQn .. Channel15_IRQn). */
+#define STM32N6_IRQ_GPDMA1_CH(n)    (68U + (n))
+#define STM32N6_IRQ_GPDMA1_CH0      STM32N6_IRQ_GPDMA1_CH(0U)
+
+/* Linked-list mode.  LBAR holds the upper 16 bits of every node address, so a
+ * channel's nodes must share one 64 KB page; LLR.LA holds the lower bits of
+ * the next node (0 ends the list), and its U* bits say which registers that
+ * node reloads, in the order T1, T2, B1, SA, DA, LL. */
+#define STM32N6_GPDMA_LBAR(c)       (STM32N6_GPDMA_CH(c) + 0x50U)
+#define STM32N6_GPDMA_LBAR_LBA_MSK  0xFFFF0000UL
+#define STM32N6_GPDMA_LLR_LA_MSK    0x0000FFFCUL
+#define STM32N6_GPDMA_LLR_ULL       (1UL << 16)
+#define STM32N6_GPDMA_LLR_UDA       (1UL << 27)
+#define STM32N6_GPDMA_LLR_USA       (1UL << 28)
+#define STM32N6_GPDMA_LLR_UB1       (1UL << 29)
+#define STM32N6_GPDMA_LLR_UT2       (1UL << 30)
+#define STM32N6_GPDMA_LLR_UT1       (1UL << 31)
+
+#define STM32N6_GPDMA_CR_SUSP       (1UL << 2)
+#define STM32N6_GPDMA_CR_DTEIE      (1UL << 10)
+#define STM32N6_GPDMA_CR_ULEIE      (1UL << 11)
+#define STM32N6_GPDMA_CR_USEIE      (1UL << 12)
+#define STM32N6_GPDMA_CR_LAP        (1UL << 17)   /* node fetch on port 1 */
+#define STM32N6_GPDMA_CR_PRIO_POS   22U
+#define STM32N6_GPDMA_CR_PRIO_MSK   (3UL << STM32N6_GPDMA_CR_PRIO_POS)
+#define STM32N6_GPDMA_SR_SUSPF      (1UL << 13)
+
+/* TR1: SDW/DDW take log2 of the data width in bytes; SAP/DAP pick port 1. */
+#define STM32N6_GPDMA_DW_BYTE       0UL
+#define STM32N6_GPDMA_DW_HALF       1UL
+#define STM32N6_GPDMA_DW_WORD       2UL
+#define STM32N6_GPDMA_TR1_SAP       (1UL << 14)
+#define STM32N6_GPDMA_TR1_DAP       (1UL << 30)
+
+/* TR2: REQSEL picks the hardware request, DREQ says it comes from the
+ * destination (memory to peripheral), TCEM when TCF sets. */
+#define STM32N6_GPDMA_TR2_REQSEL_MSK 0xFFUL
+#define STM32N6_GPDMA_TR2_DREQ      (1UL << 10)
+#define STM32N6_GPDMA_TR2_TCEM_POS  30U
+#define STM32N6_GPDMA_TR2_TCEM_LAST_LLI (3UL << STM32N6_GPDMA_TR2_TCEM_POS)
+
+#define STM32N6_GPDMA_BR1_BNDT_MSK  0xFFFFUL      /* bytes per block */
+
+/* HPDMA1 request numbers (ST's HPDMA1_REQUEST_USART1_RX/_TX). */
+#define STM32N6_HPDMA1_REQ_USART1_RX 107U
+#define STM32N6_HPDMA1_REQ_USART1_TX 108U
+
+/* CRC unit, secure alias (ST's CRC_BASE_S).  Clock: STM32N6_RCC_AHB4ENR_CRC.
+ * POL keeps its reset value, the CRC-32 polynomial 0x04C11DB7.  REV_IN must
+ * match the width DR is written with: byte reversal for 8-bit writes, word
+ * reversal for 32-bit writes of little-endian data. */
+#define STM32N6_CRC_BASE            0x56024C00UL
+#define STM32N6_CRC_DR              (STM32N6_CRC_BASE + 0x00U)
+#define STM32N6_CRC_CR              (STM32N6_CRC_BASE + 0x08U)
+#define STM32N6_CRC_INIT            (STM32N6_CRC_BASE + 0x10U)
+#define STM32N6_CRC_POL             (STM32N6_CRC_BASE + 0x14U)
+#define STM32N6_CRC_CR_RESET        (1UL << 0)
+#define STM32N6_CRC_CR_REV_IN_POS   5U
+#define STM32N6_CRC_CR_REV_IN_BYTE  (1UL << STM32N6_CRC_CR_REV_IN_POS)
+#define STM32N6_CRC_CR_REV_IN_WORD  (3UL << STM32N6_CRC_CR_REV_IN_POS)
+#define STM32N6_CRC_CR_REV_OUT_BIT  (1UL << 7)
 
 /* DCMIPP and CSI-2 host. Both addresses are the SECURE APB5 aliases used by
  * this port. Stage 1 wires only register names and IRQ slots; the driver owns

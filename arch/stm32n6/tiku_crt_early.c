@@ -86,6 +86,22 @@ void tiku_stm32n6_ltdc_lo_err_isr(void)     __attribute__((weak, alias("stm32n6_
 void tiku_stm32n6_ltdc_up_isr(void)         __attribute__((weak, alias("stm32n6_default_handler")));
 void tiku_stm32n6_ltdc_up_err_isr(void)     __attribute__((weak, alias("stm32n6_default_handler")));
 
+/* USART1 and HPDMA1 channels 1-15: the serial harness app defines the USART1
+ * handler and those of the channels it uses (tiku_dma_arch.c owns channel 0);
+ * every other build links the default handler. */
+void tiku_stm32n6_usart1_isr(void)          __attribute__((weak, alias("stm32n6_default_handler")));
+#define GPDMA_WEAK(n) \
+    void tiku_stm32n6_gpdma_ch##n##_isr(void) __attribute__((weak, alias("stm32n6_default_handler")));
+GPDMA_WEAK(1)  GPDMA_WEAK(2)  GPDMA_WEAK(3)  GPDMA_WEAK(4)
+GPDMA_WEAK(5)  GPDMA_WEAK(6)  GPDMA_WEAK(7)  GPDMA_WEAK(8)
+GPDMA_WEAK(9)  GPDMA_WEAK(10) GPDMA_WEAK(11) GPDMA_WEAK(12)
+GPDMA_WEAK(13) GPDMA_WEAK(14) GPDMA_WEAK(15)
+
+_Static_assert(STM32N6_IRQ_USART1 < STM32N6_NUM_EXT_IRQS,
+               "USART1 vector lies outside the table");
+_Static_assert(STM32N6_IRQ_GPDMA1_CH(15U) < STM32N6_NUM_EXT_IRQS,
+               "HPDMA1 channel 15 vector lies outside the table");
+
 /* One EXTI vector per line; tiku_gpio_irq_arch.c defines the handlers. */
 #define EXTI_WEAK(n) \
     void tiku_stm32n6_exti##n##_isr(void) __attribute__((weak, alias("stm32n6_default_handler")));
@@ -242,6 +258,23 @@ const stm32n6_isr_t tiku_stm32n6_vectors[16 + STM32N6_NUM_EXT_IRQS] = {
     [16 + STM32N6_IRQ_LTDC_LO_ERR] = tiku_stm32n6_ltdc_lo_err_isr,
     [16 + STM32N6_IRQ_LTDC_UP]     = tiku_stm32n6_ltdc_up_isr,
     [16 + STM32N6_IRQ_LTDC_UP_ERR] = tiku_stm32n6_ltdc_up_err_isr,
+    [16 + STM32N6_IRQ_USART1]      = tiku_stm32n6_usart1_isr,
+
+    [16 + STM32N6_IRQ_GPDMA1_CH( 1U)] = tiku_stm32n6_gpdma_ch1_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH( 2U)] = tiku_stm32n6_gpdma_ch2_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH( 3U)] = tiku_stm32n6_gpdma_ch3_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH( 4U)] = tiku_stm32n6_gpdma_ch4_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH( 5U)] = tiku_stm32n6_gpdma_ch5_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH( 6U)] = tiku_stm32n6_gpdma_ch6_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH( 7U)] = tiku_stm32n6_gpdma_ch7_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH( 8U)] = tiku_stm32n6_gpdma_ch8_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH( 9U)] = tiku_stm32n6_gpdma_ch9_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH(10U)] = tiku_stm32n6_gpdma_ch10_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH(11U)] = tiku_stm32n6_gpdma_ch11_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH(12U)] = tiku_stm32n6_gpdma_ch12_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH(13U)] = tiku_stm32n6_gpdma_ch13_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH(14U)] = tiku_stm32n6_gpdma_ch14_isr,
+    [16 + STM32N6_IRQ_GPDMA1_CH(15U)] = tiku_stm32n6_gpdma_ch15_isr,
 
     [16 + STM32N6_IRQ_EXTI0 +  0] = tiku_stm32n6_exti0_isr,
     [16 + STM32N6_IRQ_EXTI0 +  1] = tiku_stm32n6_exti1_isr,
