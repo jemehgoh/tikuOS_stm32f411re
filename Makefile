@@ -317,6 +317,21 @@ endif
 TIKU_NPU_ENABLE := 1
 endif
 
+# The serial harness runs the same model, and owns USART1 (the console):
+# nothing else may read it, so the shell must be off.
+ifeq ($(TIKU_STM32N6_DK_HARNESS_ENABLE),1)
+ifneq ($(BOARD),stm32n6570_dk)
+$(error TIKU_STM32N6_DK_HARNESS_ENABLE=1 requires BOARD=stm32n6570_dk)
+endif
+ifeq ($(TIKU_STM32N6_DK_EDGE_DETECT_ENABLE),1)
+$(error TIKU_STM32N6_DK_HARNESS_ENABLE=1 and TIKU_STM32N6_DK_EDGE_DETECT_ENABLE=1 each own the image's autostart processes; pick one)
+endif
+ifeq ($(TIKU_SHELL_ENABLE),1)
+$(error TIKU_STM32N6_DK_HARNESS_ENABLE=1 needs TIKU_SHELL_ENABLE=0: the harness owns USART1)
+endif
+TIKU_NPU_ENABLE := 1
+endif
+
 # An immediate (:=) assignment, so it must stay below the lines that resolve
 # BOARD.  Above them, $(BOARD_CAPS_$(BOARD)) expands to nothing: no
 # -DTIKU_BOARD_HAS_* reaches the compiler, while the board_has gates, which
