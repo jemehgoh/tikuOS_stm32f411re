@@ -7,23 +7,18 @@
  *
  * tiku_bench.c - portable micro-benchmark timebase.
  *
- * RP2350 and Ambiq use the DWT cycle counter when init sees it advance, and
- * the htimer otherwise, as every other port does.  Nordic stays on the
- * htimer (TIMER20) because its DWT counter stops without a debugger attached.
+ * The kernel cycle counter (kernel/timers/tiku_cycles.h) when the port has
+ * one and init sees it advance, and the htimer otherwise.  STM32N6, RP2350
+ * and Ambiq have the counter; Nordic does not, because its DWT counter stops
+ * without a debugger attached, so it stays on the htimer (TIMER20).
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "tiku_bench.h"
-#include <hal/tiku_cpu.h>
 #include "tiku.h"
+#include <kernel/timers/tiku_cycles.h>
 #include <kernel/timers/tiku_htimer.h>
-
-#define TIKU_DEMCR_ADDR       0xE000EDFCUL
-#define TIKU_DWT_CTRL_ADDR    0xE0001000UL
-#define TIKU_DWT_CYCCNT_ADDR  0xE0001004UL
-#define TIKU_DEMCR_TRCENA     (1UL << 24)
-#define TIKU_DWT_CYCCNTENA    (1UL << 0)
 
 enum tiku_bench_backend {
     TIKU_BENCH_HTIMER = 0,
@@ -32,41 +27,20 @@ enum tiku_bench_backend {
 
 static uint8_t s_backend = TIKU_BENCH_HTIMER;
 
-#if defined(PLATFORM_RP2350) || defined(PLATFORM_AMBIQ)
-static volatile uint32_t *const s_demcr =
-    (volatile uint32_t *)(uintptr_t)TIKU_DEMCR_ADDR;
-static volatile uint32_t *const s_dwt_ctrl =
-    (volatile uint32_t *)(uintptr_t)TIKU_DWT_CTRL_ADDR;
-static volatile uint32_t *const s_dwt_cyccnt =
-    (volatile uint32_t *)(uintptr_t)TIKU_DWT_CYCCNT_ADDR;
-#endif
-
 void
 tiku_bench_init(void)
 {
-    s_backend = TIKU_BENCH_HTIMER;
-#if defined(PLATFORM_RP2350) || defined(PLATFORM_AMBIQ)
-    *s_demcr |= TIKU_DEMCR_TRCENA;
-    *s_dwt_cyccnt = 0u;
-    *s_dwt_ctrl |= TIKU_DWT_CYCCNTENA;
-    if ((*s_dwt_ctrl & TIKU_DWT_CYCCNTENA) != 0u) {
-        uint32_t before = *s_dwt_cyccnt;
-        __asm__ volatile ("nop\n\tnop\n\tnop\n\tnop" ::: "memory");
-        if (*s_dwt_cyccnt != before) {
-            s_backend = TIKU_BENCH_DWT;
-        }
-    }
-#endif
+    /* Also starts the counter on a port that keeps it off until used. */
+    s_backend = (tiku_cycles_init() == TIKU_CYCLES_OK) ? TIKU_BENCH_DWT
+                                                        : TIKU_BENCH_HTIMER;
 }
 
 tiku_bench_time_t
 tiku_bench_now(void)
 {
-#if defined(PLATFORM_RP2350) || defined(PLATFORM_AMBIQ)
     if (s_backend == TIKU_BENCH_DWT) {
-        return *s_dwt_cyccnt;
+        return tiku_cycles_now();
     }
-#endif
     return (tiku_bench_time_t)tiku_htimer_arch_now();
 }
 
@@ -74,7 +48,7 @@ uint32_t
 tiku_bench_delta(tiku_bench_time_t start, tiku_bench_time_t end)
 {
     if (s_backend == TIKU_BENCH_DWT) {
-        return end - start;
+        return tiku_cycles_delta(start, end);
     }
     return (uint32_t)(uint16_t)((uint16_t)end - (uint16_t)start);
 }
@@ -97,11 +71,11 @@ tiku_bench_hz(void)
     if (s_backend != TIKU_BENCH_DWT) {
         return (uint32_t)TIKU_HTIMER_ARCH_SECOND;
     }
-    /* The DWT counts core cycles at the clock tiku_cpu_mclk_hz() reports.
-     * TIKU_MAIN_CPU_HZ is the boot frequency, used when that returns 0. */
+    /* TIKU_MAIN_CPU_HZ is the boot frequency, for a port that cannot report
+     * its counter's rate. */
     {
-        unsigned long hz = tiku_cpu_mclk_hz();
-        return (hz != 0UL) ? (uint32_t)hz : (uint32_t)TIKU_MAIN_CPU_HZ;
+        uint32_t hz = tiku_cycles_hz();
+        return (hz != 0u) ? hz : (uint32_t)TIKU_MAIN_CPU_HZ;
     }
 }
 

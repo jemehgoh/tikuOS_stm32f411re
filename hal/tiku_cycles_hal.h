@@ -21,6 +21,10 @@
 
 #if defined(PLATFORM_STM32N6)
 #include "arch/stm32n6/tiku_cycles_arch.h"
+#elif defined(PLATFORM_RP2350)
+#include "arch/arm-rp2350/tiku_cycles_arch.h"
+#elif defined(PLATFORM_AMBIQ)
+#include "arch/ambiq/tiku_cycles_arch.h"
 #endif
 
 /*---------------------------------------------------------------------------*/
@@ -40,6 +44,13 @@
  *       never reset or stop a running counter.
  *   uint32_t tiku_cycles_arch_hz(void);
  *       Rate of the counter in Hz, for the clock in force now.
+ *
+ * A port whose counter costs power to keep running may add
+ *
+ *   #define TIKU_CYCLES_ARCH_ON_DEMAND 1
+ *
+ * so the kernel boot leaves it off; it then starts when a user of it, such
+ * as tiku_bench_init() or tiku_prof_init(), calls tiku_cycles_init().
  *
  * Optionally, an exception counter:
  *
@@ -76,6 +87,10 @@ static inline uint16_t tiku_cycles_arch_exc_now(void) { return 0u; }
 
 #ifndef TIKU_CYCLES_ARCH_HAS_REF
 #define TIKU_CYCLES_ARCH_HAS_REF 0
+#endif
+
+#ifndef TIKU_CYCLES_ARCH_ON_DEMAND
+#define TIKU_CYCLES_ARCH_ON_DEMAND 0
 #endif
 
 #endif /* TIKU_CYCLES_HAL_H_ */

@@ -336,8 +336,11 @@ static int
 tiku_boot_init_services(void)
 {
     /* The cycle counter runs before any process can time with it.  A port
-     * without one carries on: tiku_cycles_available() reports it. */
+     * without one carries on: tiku_cycles_available() reports it.  A port
+     * that keeps it off to save power starts it on first use instead. */
+#if !TIKU_CYCLES_ARCH_ON_DEMAND
     (void)tiku_cycles_init();
+#endif
 
     /* Starts the process subsystem, the htimer and the software timers. */
     tiku_sched_init();
