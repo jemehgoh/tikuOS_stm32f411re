@@ -2060,6 +2060,7 @@ SRCS += arch/stm32n6/tiku_cpu_watchdog_arch.c
 SRCS += arch/stm32n6/tiku_region_arch.c
 SRCS += arch/stm32n6/tiku_wake_arch.c
 SRCS += arch/stm32n6/tiku_htimer_arch.c
+SRCS += arch/stm32n6/tiku_cycles_arch.c
 SRCS += arch/stm32n6/tiku_gpio_irq_arch.c
 SRCS += arch/stm32n6/tiku_trng_arch.c
 SRCS += arch/stm32n6/tiku_lcd_arch.c
@@ -2433,6 +2434,7 @@ else
 SRCS    += kernel/drivers/tiku_drv_empty_table.c
 endif
 SRCS += kernel/timers/tiku_clock.c
+SRCS += kernel/timers/tiku_cycles.c
 SRCS += kernel/timers/tiku_htimer.c
 SRCS += kernel/timers/tiku_timer.c
 SRCS += kernel/timers/tiku_crit.c

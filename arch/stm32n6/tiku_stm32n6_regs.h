@@ -1403,6 +1403,7 @@
 #define STM32N6_SCB_DEMCR_TRCENA    (1UL << 24)
 #define STM32N6_DWT_CTRL            0xE0001000UL
 #define STM32N6_DWT_CTRL_CYCCNTENA  (1UL << 0)
+#define STM32N6_DWT_CTRL_NOCYCCNT   (1UL << 25)  /* RO: no cycle counter */
 #define STM32N6_DWT_CYCCNT          0xE0001004UL
 #define STM32N6_DWT_LAR             0xE0001FB0UL
 #define STM32N6_DWT_LAR_KEY         0xC5ACCE55UL

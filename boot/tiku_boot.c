@@ -41,6 +41,7 @@
 #include "kernel/cpu/tiku_common.h"
 #include "kernel/memory/tiku_mem.h"
 #include "kernel/timers/tiku_clock.h"
+#include "kernel/timers/tiku_cycles.h"
 #include "kernel/scheduler/tiku_sched.h"
 #include "hal/tiku_cpu.h"        /* tiku_cpu_irq_enable() at boot-complete */
 #if defined(PLATFORM_MSP430)
@@ -334,6 +335,10 @@ tiku_boot_init_peripherals(void)
 static int
 tiku_boot_init_services(void)
 {
+    /* The cycle counter runs before any process can time with it.  A port
+     * without one carries on: tiku_cycles_available() reports it. */
+    (void)tiku_cycles_init();
+
     /* Starts the process subsystem, the htimer and the software timers. */
     tiku_sched_init();
 

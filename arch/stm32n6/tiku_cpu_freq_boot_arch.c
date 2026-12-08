@@ -18,6 +18,7 @@
 #include <arch/stm32n6/tiku_device_select.h>
 
 #include "tiku_cpu_freq_boot_arch.h"
+#include "tiku_cycles_arch.h"
 #include "tiku_gpio_arch.h"
 #include "tiku_timer_arch.h"
 #include "tiku_stm32n6_regs.h"
@@ -84,10 +85,9 @@ static unsigned long cpu_measure_hz(void) {
         return 0UL;
     }
 
-    /* The LAR unlock is harmless where LAR reads as zero and ignores writes. */
-    TIKU_REG32(STM32N6_DWT_LAR)   = STM32N6_DWT_LAR_KEY;
-    TIKU_REG32(STM32N6_SCB_DEMCR) |= STM32N6_SCB_DEMCR_TRCENA;
-    TIKU_REG32(STM32N6_DWT_CTRL)  |= STM32N6_DWT_CTRL_CYCCNTENA;
+    /* This can run before tiku_cycles_init(); enabling twice is harmless.
+     * A core without CYCCNT reads 0 cycles below, which is handled. */
+    (void)tiku_cycles_arch_enable();
 
     uint32_t start = cpu_lptim_count();
     cpu_cal_spin(20000UL);              /* confirm the counter is advancing */
