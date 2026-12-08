@@ -91,6 +91,10 @@ tiku_prof_init(void)
     unsigned i;
 
     (void)tiku_cycles_init();
+    /* A port may measure its cycle rate on the first query (the N6 spends
+     * about 4.5 ms against LPTIM1).  Take that here, not inside the first
+     * region of a caller that converts cycles to time. */
+    (void)tiku_cycles_hz();
 
     /* Overhead of an empty pair.  Region 0's extra samples sit outside the
      * measured span, so one figure holds for every region. */
