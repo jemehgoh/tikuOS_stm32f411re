@@ -19,6 +19,7 @@
 #include <interfaces/npu/tiku_npu.h>
 #include <kernel/memory/tiku_mem.h>
 #include <kernel/process/tiku_process.h>
+#include <kernel/timers/tiku_prof.h>
 
 #include "tiku_n6_model_store.h"
 #include "tiku_npu_llaton.h"
@@ -63,7 +64,19 @@ typedef struct {
     uint8_t instance_installed;
     uint8_t network_initialized;
     uint8_t running;
+    /* The submission's output buffers, invalidated when it completes. */
+    uint8_t run_out_count;
+    void *run_out_addr[TIKU_NPU_MODEL_MAX_IO];
+    uint32_t run_out_len[TIKU_NPU_MODEL_MAX_IO];
 } tiku_llaton_state_t;
+
+/* A caller's output buffer must start on a D-cache line: completion
+ * invalidates the output's lines whole, so anything else sharing its first
+ * line would be lost.  It must also own the rest of its last line.
+ * Model-owned outputs need not be aligned (the COCO model's starts 16 bytes
+ * into a line): their edge lines are in the activation pool, which no caller
+ * writes during a run and whose software epochs clean what they write. */
+#define TIKU_NPU_LLATON_OUT_ALIGN 32u
 
 static tiku_llaton_state_t ll_state;
 static tiku_npu_model_t *ll_model;
@@ -1656,6 +1669,17 @@ static void tiku_llaton_finish(LL_ATON_RT_RetValues_t ret)
     }
     struct tiku_process *owner = ll_state.owner;
     tiku_npu_model_t *model = ll_model;
+    if (ret == LL_ATON_RT_DONE) {
+        /* Drop the outputs' lines so the caller reads what the NPU wrote.
+         * Cleaned and invalidated at submission, so none is dirty here.
+         * REGION_NPU ends here, not at the NPU_DONE dispatch; a failed run
+         * never ends it, so its time is never reported as valid. */
+        for (uint8_t i = 0u; i < ll_state.run_out_count; i++) {
+            tiku_stm32n6_dcache_invalidate(ll_state.run_out_addr[i],
+                                           ll_state.run_out_len[i]);
+        }
+        tiku_prof_end(TIKU_PROF_REGION_NPU);
+    }
     ll_state.last_error = ret == LL_ATON_RT_DONE
                               ? TIKU_NPU_OK : TIKU_NPU_ERR_RUNTIME;
 #if defined(TIKU_NPU_RUN_TEST_ENABLE)
@@ -1683,6 +1707,8 @@ int tiku_npu_run(const tiku_npu_model_t *model, const void *in[], void *out[])
 {
     LL_ATON_RT_RetValues_t ret;
     struct tiku_process *owner = TIKU_PROCESS_CURRENT();
+    const void *in_addr[TIKU_NPU_MODEL_MAX_IO];
+    uint32_t in_len[TIKU_NPU_MODEL_MAX_IO];
 
     if (model == NULL || in == NULL || out == NULL || model != ll_model ||
         !model->container_loaded || owner == NULL)
@@ -1693,6 +1719,10 @@ int tiku_npu_run(const tiku_npu_model_t *model, const void *in[], void *out[])
     if (!ll_worker_started) {
         tiku_process_start(&npu_llaton_worker, NULL);
         ll_worker_started = 1u;
+    }
+    if (model->io.input_count > TIKU_NPU_MODEL_MAX_IO ||
+        model->io.output_count > TIKU_NPU_MODEL_MAX_IO) {
+        return TIKU_NPU_ERR_ARGUMENT;
     }
     for (uint16_t i = 0u; i < model->io.input_count; i++) {
         const LL_Buffer_InfoTypeDef *desc =
@@ -1712,6 +1742,9 @@ int tiku_npu_run(const tiku_npu_model_t *model, const void *in[], void *out[])
                         desc != NULL ? (unsigned)LL_Buffer_len(desc) : 0u);
             return TIKU_NPU_ERR_ARGUMENT;
         }
+        in_addr[i] = in[i] != NULL ? in[i]
+                                   : (const void *)LL_Buffer_addr_start(desc);
+        in_len[i] = LL_Buffer_len(desc);
     }
     for (uint16_t i = 0u; i < model->io.output_count; i++) {
         const LL_Buffer_InfoTypeDef *desc =
@@ -1721,7 +1754,8 @@ int tiku_npu_run(const tiku_npu_model_t *model, const void *in[], void *out[])
         if (out[i] == NULL && desc != NULL) {
             io_rc = LL_ATON_User_IO_NOERROR;   /* model-owned buffer */
         } else if (out[i] != NULL && desc != NULL &&
-                   ((uintptr_t)out[i] & 3u) == 0u) {
+                   ((uintptr_t)out[i] & (TIKU_NPU_LLATON_OUT_ALIGN - 1u)) ==
+                       0u) {
             io_rc = LL_ATON_Set_User_Output_Buffer(
                 &ll_state.instance, i, out[i], LL_Buffer_len(desc));
         }
@@ -1731,6 +1765,25 @@ int tiku_npu_run(const tiku_npu_model_t *model, const void *in[], void *out[])
                         desc != NULL ? (unsigned)LL_Buffer_len(desc) : 0u);
             return TIKU_NPU_ERR_ARGUMENT;
         }
+        ll_state.run_out_addr[i] = out[i] != NULL
+                                       ? out[i]
+                                       : (void *)LL_Buffer_addr_start(desc);
+        ll_state.run_out_len[i] = LL_Buffer_len(desc);
+    }
+    ll_state.run_out_count = (uint8_t)model->io.output_count;
+
+    /* REGION_NPU (harness protocol section 8.2) spans the cache work, the
+     * NPU and the wait; tiku_llaton_finish() ends it.  The NPU reads and
+     * writes memory behind the D-cache: push the inputs out, and leave no
+     * line over an output, dirty or clean, that could be written back over
+     * or read in place of what the NPU writes. */
+    tiku_prof_begin(TIKU_PROF_REGION_NPU);
+    for (uint16_t i = 0u; i < model->io.input_count; i++) {
+        tiku_stm32n6_dcache_clean(in_addr[i], in_len[i]);
+    }
+    for (uint8_t i = 0u; i < ll_state.run_out_count; i++) {
+        tiku_stm32n6_dcache_clean_invalidate(ll_state.run_out_addr[i],
+                                             ll_state.run_out_len[i]);
     }
 #if defined(TIKU_NPU_RUN_TEST_ENABLE)
     ll_run_trace.submissions++;

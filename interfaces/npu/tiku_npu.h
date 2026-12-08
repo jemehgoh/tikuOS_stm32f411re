@@ -160,6 +160,13 @@ void *tiku_npu_model_io_buffer(const tiku_npu_model_t *model, int is_output,
  * An in[]/out[] entry that is NULL selects the model-owned buffer returned by
  * tiku_npu_model_io_buffer(); a non-NULL entry is bound as a user buffer and
  * is rejected with TIKU_NPU_ERR_ARGUMENT if the network does not accept one.
+ * A user output buffer must start on a 32-byte D-cache line and own the rest
+ * of its last line.
+ *
+ * The driver does the D-cache work: it cleans the inputs and cleans and
+ * invalidates the outputs at submission, and invalidates the outputs again
+ * before TIKU_EVENT_NPU_DONE, so the caller needs none.  With the profiler
+ * built in, that span is REGION_NPU (kernel/timers/tiku_prof.h).
  */
 int tiku_npu_run(const tiku_npu_model_t *model,
                  const void *in[], void *out[]);

@@ -18,6 +18,7 @@
 
 #include <kernel/memory/tiku_mem.h>
 #include <interfaces/npu/tiku_npu.h>
+#include <kernel/timers/tiku_prof.h>
 #include "tiku_npu_arch.h"
 #include "tiku_npu_llaton.h"
 #include "tiku_npu_mem.h"
@@ -117,9 +118,12 @@ static int npu_rif_configure(void)
             STM32N6_RIFSC_NPU_BIT) != 0U;
 }
 
-/* The vector entry is retained as a thin bridge to ATON_STD_IRQHandler. */
+/* The vector entry is retained as a thin bridge to ATON_STD_IRQHandler.
+ * It marks itself expected here, not in the bridge: a test that calls the
+ * bridge directly takes no exception, so must not count one. */
 void tiku_stm32n6_npu_end_of_epoch_isr(void)
 {
+    TIKU_PROF_IRQ_EXPECTED(TIKU_PROF_IRQ_NPU);
     tiku_npu_llaton_irq_bridge();
 }
 
