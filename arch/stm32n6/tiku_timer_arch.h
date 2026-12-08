@@ -82,6 +82,18 @@ unsigned short         tiku_clock_arch_fine(void);
 /** @brief Sub-tick range. @return One more than the maximum fine value */
 int                    tiku_clock_arch_fine_max(void);
 
+/**
+ * @brief LPTIM1 counts since boot, at TIKU_STM32N6_LPTIM_HZ.
+ *
+ * Counts a reload the tick interrupt has not yet taken, so the result stays
+ * monotonic while interrupts are masked, as long as that lasts under half a
+ * tick (TIKU_CLOCK_ARCH_INTERVAL / 2 counts).  Masking for a full tick or
+ * more loses ticks from the kernel clock itself.
+ *
+ * @return Count since tiku_clock_arch_init()
+ */
+unsigned long long     tiku_stm32n6_lptim1_counts(void);
+
 /** @brief Milliseconds to ticks, rounded up so a wait is never short. */
 #define TIKU_CLOCK_ARCH_MS_TO_TICKS(ms) \
     (((unsigned long)(ms) * TIKU_CLOCK_ARCH_SECOND + 999UL) / 1000UL)

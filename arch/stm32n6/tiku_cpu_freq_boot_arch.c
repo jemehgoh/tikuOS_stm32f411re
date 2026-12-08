@@ -19,6 +19,7 @@
 
 #include "tiku_cpu_freq_boot_arch.h"
 #include "tiku_cycles_arch.h"
+#include "tiku_debug_arch.h"
 #include "tiku_gpio_arch.h"
 #include "tiku_timer_arch.h"
 #include "tiku_stm32n6_regs.h"
@@ -27,6 +28,11 @@
 #define HSI_READY_SPINS     1000000UL
 
 void tiku_cpu_boot_stm32n6_init(void) {
+#if (TIKU_BOARD_DEBUG_OPEN + 0)
+    /* First, so the PMU may count from the start; see the board header. */
+    (void)tiku_stm32n6_debug_open();
+#endif
+
     TIKU_REG32(STM32N6_RCC_CR) |= STM32N6_RCC_CR_HSION;
 
     unsigned long spins = HSI_READY_SPINS;

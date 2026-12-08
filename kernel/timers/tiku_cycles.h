@@ -36,10 +36,13 @@ typedef uint32_t tiku_cycles_t;
 /**
  * @brief Start the counter and check that it advances.
  *
- * The boot calls this before tiku_sched_init().  Calling it again is safe
- * and does not reset the count.
+ * Also starts the exception counter and the reference timer where the port
+ * has them; see tiku_cycles_exc_available() and tiku_cycles_ref_hz().  The
+ * boot calls this after tiku_clock_init() and before tiku_sched_init().
+ * Calling it again is safe and resets no count.
  *
- * @return TIKU_CYCLES_OK, TIKU_CYCLES_ERR_ABSENT or TIKU_CYCLES_ERR_STOPPED
+ * @return TIKU_CYCLES_OK, TIKU_CYCLES_ERR_ABSENT or TIKU_CYCLES_ERR_STOPPED,
+ *         for the cycle counter alone
  */
 int tiku_cycles_init(void);
 
@@ -84,5 +87,62 @@ static inline uint32_t tiku_cycles_delta(tiku_cycles_t start,
 {
     return (uint32_t)(end - start);
 }
+
+/*---------------------------------------------------------------------------*/
+/* EXCEPTIONS TAKEN                                                          */
+/*---------------------------------------------------------------------------*/
+
+/** @brief Wrapping count of exceptions (interrupts and faults) taken. */
+typedef uint16_t tiku_cycles_exc_t;
+
+/**
+ * @brief Whether the last tiku_cycles_init() started the exception counter.
+ * @return 1 when tiku_cycles_exc_now() counts, 0 otherwise
+ */
+int tiku_cycles_exc_available(void);
+
+/**
+ * @brief Read the exception count.
+ *
+ * Like tiku_cycles_now(), it does not check availability.
+ *
+ * @return Exceptions taken, modulo 2^16
+ */
+static inline tiku_cycles_exc_t tiku_cycles_exc_now(void)
+{
+    return (tiku_cycles_exc_t)tiku_cycles_arch_exc_now();
+}
+
+/**
+ * @brief Exceptions taken from @p start to @p end, across at most one wrap.
+ * @param start  Earlier tiku_cycles_exc_now() value
+ * @param end    Later tiku_cycles_exc_now() value
+ * @return end - start, modulo 2^16
+ */
+static inline uint16_t tiku_cycles_exc_delta(tiku_cycles_exc_t start,
+                                             tiku_cycles_exc_t end)
+{
+    return (uint16_t)(end - start);
+}
+
+/*---------------------------------------------------------------------------*/
+/* REFERENCE TIMER                                                           */
+/*---------------------------------------------------------------------------*/
+
+/**
+ * @brief Read a free-running timer that keeps counting while the core
+ *        sleeps, to cross-check a cycle count.
+ *
+ * Wraps at 32 bits: take differences with unsigned subtraction.
+ *
+ * @return Count at tiku_cycles_ref_hz(), or 0 when there is no reference
+ */
+uint32_t tiku_cycles_ref_now(void);
+
+/**
+ * @brief Rate of the reference timer.
+ * @return Hz, or 0 when there is no reference
+ */
+uint32_t tiku_cycles_ref_hz(void);
 
 #endif /* TIKU_CYCLES_H_ */

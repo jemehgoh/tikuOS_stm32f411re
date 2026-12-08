@@ -167,6 +167,17 @@
 #ifndef TIKU_BOARD_HSPI_TIER
 #define TIKU_BOARD_HSPI_TIER        1
 #endif
+
+/* TIKU_BOARD_DEBUG_OPEN 1 has the boot open debug authentication in BSEC,
+ * Secure and Non-secure, at the current HDPL.  The kernel needs it for the
+ * PMU exception count (tiku_cycles_exc_*), which only counts while Secure
+ * non-invasive debug is allowed.  BSEC cannot open non-invasive debug alone:
+ * this also lets a debugger halt the core and read Secure memory.  For a
+ * development kit only; EXTRA_CFLAGS=-DTIKU_BOARD_DEBUG_OPEN=0 turns it off,
+ * and then the exception count reports unavailable. */
+#ifndef TIKU_BOARD_DEBUG_OPEN
+#define TIKU_BOARD_DEBUG_OPEN       1
+#endif
 #define TIKU_BOARD_HSPI_CTRL_PORT   STM32N6_GPIO_PORT_O
 #define TIKU_BOARD_HSPI_NCS_PIN     0U
 #define TIKU_BOARD_HSPI_DQS0_PIN    2U

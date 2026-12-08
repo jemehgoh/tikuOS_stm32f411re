@@ -1404,6 +1404,56 @@
 #define STM32N6_DWT_CTRL            0xE0001000UL
 #define STM32N6_DWT_CTRL_CYCCNTENA  (1UL << 0)
 #define STM32N6_DWT_CTRL_NOCYCCNT   (1UL << 25)  /* RO: no cycle counter */
+
+/* Armv8.1-M PMU (layout as CMSIS core_cm55.h PMU_Type).  Event counters are
+ * 16 bits.  CTRL bits 1, 2 and 5 reset the event counters, reset the cycle
+ * counter and stop it: never set them, the cycle counter may be CYCCNT. */
+#define STM32N6_PMU_EVCNTR0         0xE0003000UL
+#define STM32N6_PMU_EVTYPER0        0xE0003400UL
+#define STM32N6_PMU_CNTENSET        0xE0003C00UL
+#define STM32N6_PMU_TYPE            0xE0003E00UL
+#define STM32N6_PMU_TYPE_NUM_CNTS   0xFFUL
+#define STM32N6_PMU_CTRL            0xE0003E04UL
+#define STM32N6_PMU_CTRL_ENABLE     (1UL << 0)
+#define STM32N6_PMU_AUTHSTATUS      0xE0003FB8UL
+#define STM32N6_PMU_AUTHSTATUS_SNID_POS 6U        /* 0b11: Secure counting on */
+#define STM32N6_PMU_AUTHSTATUS_SNID_MSK (0x3UL << 6)
+#define STM32N6_PMU_EVT_EXC_TAKEN   0x0009UL     /* exception entry */
+
+/* BSEC debug authentication (Secure alias; CMSIS stm32n657xx.h BSEC_TypeDef).
+ * DBGCR fields take ST's 8-bit keys: AUTH_HDPL [23:16] the HDPL at which
+ * debug opens (the HDPLSR code of that level), AUTH_SEC [31:24] 0xB4 Secure
+ * debug authorised, UNLOCK [15:8] 0xB4 Non-secure debug authorised. */
+#define STM32N6_BSEC_BASE           0x56009000UL
+#define STM32N6_BSEC_DBGCR          (STM32N6_BSEC_BASE + 0xE8CU)
+#define STM32N6_BSEC_AP_UNLOCK      (STM32N6_BSEC_BASE + 0xE90U)
+#define STM32N6_BSEC_HDPLSR         (STM32N6_BSEC_BASE + 0xE94U)
+#define STM32N6_BSEC_HDPL_0         0xB4UL       /* HDPLSR / AUTH_HDPL codes */
+#define STM32N6_BSEC_HDPL_1         0x51UL
+#define STM32N6_BSEC_HDPL_2         0x8AUL
+#define STM32N6_BSEC_HDPL_3         0x6FUL
+#define STM32N6_BSEC_DBGCR_AUTH_HDPL_POS 16U
+#define STM32N6_BSEC_DBGCR_AUTH_SEC   (0xB4UL << 24)
+#define STM32N6_BSEC_DBGCR_UNLOCK     (0xB4UL << 8)
+#define STM32N6_BSEC_AP_UNLOCK_KEY  0xB4UL
+#define STM32N6_RCC_APB4HENR_BSECEN (1UL << 1)   /* RCC APB4ENR2.BSECEN */
+
+/* RCC sleep clock gates: a peripheral whose bit is clear stops in WFI. */
+#define STM32N6_RCC_APB1LPENR1      (STM32N6_RCC_BASE + 0x2A4U)
+#define STM32N6_RCC_APB1LPENR1_LPTIM1 (1UL << 9)
+#define STM32N6_RCC_APB2LPENR       (STM32N6_RCC_BASE + 0x2ACU)
+#define STM32N6_RCC_APB2LPENR_USART1  (1UL << 4)
+/* Write-1 set (+0x800) and clear (+0x1000) aliases of the two above. */
+#define STM32N6_RCC_APB1LPENSR1     (STM32N6_RCC_BASE + 0xAA4U)
+#define STM32N6_RCC_APB1LPENCR1     (STM32N6_RCC_BASE + 0x12A4U)
+#define STM32N6_RCC_APB2LPENSR      (STM32N6_RCC_BASE + 0xAACU)
+#define STM32N6_RCC_APB2LPENCR      (STM32N6_RCC_BASE + 0x12ACU)
+/* per_ck in sleep.  LPTIM1 counts on per_ck (CLKP), so it stops in WFI
+ * without PERLPEN even when its own LPEN bit is set. */
+#define STM32N6_RCC_MISCLPENR       (STM32N6_RCC_BASE + 0x288U)
+#define STM32N6_RCC_MISCLPENSR      (STM32N6_RCC_BASE + 0xA88U)
+#define STM32N6_RCC_MISCLPENCR      (STM32N6_RCC_BASE + 0x1288U)
+#define STM32N6_RCC_MISCLPENR_PERLPEN (1UL << 6)
 #define STM32N6_DWT_CYCCNT          0xE0001004UL
 #define STM32N6_DWT_LAR             0xE0001FB0UL
 #define STM32N6_DWT_LAR_KEY         0xC5ACCE55UL

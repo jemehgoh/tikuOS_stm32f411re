@@ -183,6 +183,29 @@ void tiku_clock_arch_delay(unsigned int us) {
     }
 }
 
+unsigned long long tiku_stm32n6_lptim1_counts(void) {
+    tiku_clock_arch_time_t ticks;
+    uint32_t cnt, reloaded;
+
+    /* CNT before ARRM: ARRM is set at CNT == ARR, one count before CNT
+     * returns to 0, so a CNT read after the reload always finds it set.
+     * Re-read when the tick interrupt ran in between. */
+    do {
+        ticks    = g_ticks;
+        cnt      = lptim_count();
+        reloaded = TIKU_REG32(STM32N6_LPTIM_ISR(LPTIM)) &
+                   STM32N6_LPTIM_ISR_ARRM;
+    } while (ticks != g_ticks);
+
+    /* The counter reloaded but the interrupt has not counted it: interrupts
+     * are masked, or this runs in a handler that preempted it.  A small CNT
+     * is past the reload; a large one is ARR itself, still in this tick. */
+    if (reloaded != 0UL && cnt < (TIKU_CLOCK_ARCH_INTERVAL / 2UL)) {
+        ticks++;
+    }
+    return ((unsigned long long)ticks * TIKU_CLOCK_ARCH_INTERVAL) + cnt;
+}
+
 unsigned short tiku_clock_arch_fine(void) {
     return (unsigned short)lptim_count();
 }

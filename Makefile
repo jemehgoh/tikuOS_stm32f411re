@@ -2061,6 +2061,7 @@ SRCS += arch/stm32n6/tiku_region_arch.c
 SRCS += arch/stm32n6/tiku_wake_arch.c
 SRCS += arch/stm32n6/tiku_htimer_arch.c
 SRCS += arch/stm32n6/tiku_cycles_arch.c
+SRCS += arch/stm32n6/tiku_debug_arch.c
 SRCS += arch/stm32n6/tiku_gpio_irq_arch.c
 SRCS += arch/stm32n6/tiku_trng_arch.c
 SRCS += arch/stm32n6/tiku_lcd_arch.c
