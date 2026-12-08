@@ -330,6 +330,8 @@ ifeq ($(TIKU_SHELL_ENABLE),1)
 $(error TIKU_STM32N6_DK_HARNESS_ENABLE=1 needs TIKU_SHELL_ENABLE=0: the harness owns USART1)
 endif
 TIKU_NPU_ENABLE := 1
+# Its RESULT carries the profiler's timings (harness_protocol.md section 8).
+TIKU_PROF_ENABLE ?= 1
 endif
 
 # An immediate (:=) assignment, so it must stay below the lines that resolve
@@ -2437,6 +2439,15 @@ endif
 SRCS += kernel/timers/tiku_clock.c
 SRCS += kernel/timers/tiku_cycles.c
 SRCS += kernel/timers/tiku_htimer.c
+
+# TIKU_PROF_ENABLE=1 builds the region profiler (kernel/timers/tiku_prof.h).
+# Off, every profiler call compiles to nothing.  The serial harness turns it
+# on; the prof acceptance test needs it on the make line.
+TIKU_PROF_ENABLE ?= 0
+ifeq ($(TIKU_PROF_ENABLE),1)
+CFLAGS += -DTIKU_PROF_ENABLE=1
+SRCS += kernel/timers/tiku_prof.c
+endif
 SRCS += kernel/timers/tiku_timer.c
 SRCS += kernel/timers/tiku_crit.c
 

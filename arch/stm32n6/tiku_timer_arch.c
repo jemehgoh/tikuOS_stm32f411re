@@ -16,6 +16,7 @@
 #include "tiku_timer_arch.h"
 #include "tiku_stm32n6_regs.h"
 #include <kernel/scheduler/tiku_sched.h>
+#include <kernel/timers/tiku_prof.h>
 
 #define LPTIM   STM32N6_LPTIM1_BASE
 
@@ -106,6 +107,9 @@ void tiku_clock_arch_init(void) {
  * Replaces the weak alias in tiku_crt_early.c.
  */
 void tiku_stm32n6_lptim1_isr(void) {
+    /* The tick is expected inside a profiled NPU run, not a disturbance. */
+    TIKU_PROF_IRQ_EXPECTED(TIKU_PROF_IRQ_TICK);
+
     uint32_t isr = TIKU_REG32(STM32N6_LPTIM_ISR(LPTIM));
 
     /* Channel 1 is the high-resolution alarm; the driver that owns it is in
