@@ -37,6 +37,9 @@ static uint8_t mem_restore_status = TIKU_NVM_RESTORE_VIRGIN;
 
 /** @brief Erase/program cycles spent this boot. */
 static uint32_t mem_program_count;
+/* 1 when a flush was put off because the NOR window was held (an NPU
+ * inference running); tiku_mem_arch_nvm_flush_deferred() does it later. */
+static uint8_t mem_flush_pending;
 
 /** @brief Byte length of the durable region, capped at the mirror's room. */
 static size_t mem_uninit_size(void) {
@@ -155,9 +158,20 @@ int tiku_mem_arch_nvm_flush_status(void) {
         if (hdr[TIKU_NVM_MIRROR_W_MAGIC] == TIKU_NVM_MIRROR_MAGIC_V2 &&
             hdr[TIKU_NVM_MIRROR_W_LEN]   == (uint32_t)len &&
             hdr[TIKU_NVM_MIRROR_W_CRC]   == crc) {
+            mem_flush_pending = 0U;
             return 0;
         }
     }
+
+    /* An erase now would take the window down under an inference.  The
+     * mirror is a snapshot of the region, so one flush when the hold drops
+     * captures this change and any made meanwhile; report success, as
+     * decided for the XIP interlock (a power cut before then loses it). */
+    if (tiku_ospi_window_held()) {
+        mem_flush_pending = 1U;
+        return 0;
+    }
+    mem_flush_pending = 0U;
 
     /* The header is programmed last: a power cut before it is programmed
      * leaves the magic erased, and the next boot restores nothing
@@ -171,15 +185,18 @@ int tiku_mem_arch_nvm_flush_status(void) {
     for (unsigned i = 0U; i < TIKU_OSPI_MIRROR_SECTORS; i++) {
         if (tiku_ospi_erase_sector(TIKU_OSPI_MIRROR_ADDR +
                                    (i * TIKU_OSPI_SECTOR_SIZE)) != TIKU_OSPI_OK) {
+            (void)tiku_ospi_mmap_enable();  /* readers need the window back */
             return -1;
         }
     }
     if (tiku_ospi_program(TIKU_OSPI_MIRROR_ADDR + TIKU_NVM_MIRROR_HDR_BYTES,
                           &__uninit_start, (uint32_t)len) != TIKU_OSPI_OK) {
+        (void)tiku_ospi_mmap_enable();
         return -1;
     }
     if (tiku_ospi_program(TIKU_OSPI_MIRROR_ADDR, hdr_out,
                           sizeof(hdr_out)) != TIKU_OSPI_OK) {
+        (void)tiku_ospi_mmap_enable();
         return -1;
     }
     mem_program_count++;
@@ -190,6 +207,23 @@ int tiku_mem_arch_nvm_flush_status(void) {
 void tiku_mem_arch_nvm_flush(void)
 {
     (void)tiku_mem_arch_nvm_flush_status();
+}
+
+int tiku_mem_arch_nvm_flush_deferred(void)
+{
+    if (!mem_flush_pending || tiku_ospi_window_held()) {
+        return 0;
+    }
+    int rc = tiku_mem_arch_nvm_flush_status();
+    if (rc != 0) {
+        mem_flush_pending = 1U;     /* the next flush retries it */
+    }
+    return rc;
+}
+
+int tiku_mem_arch_nvm_flush_is_pending(void)
+{
+    return mem_flush_pending ? 1 : 0;
 }
 
 int tiku_mem_arch_nvm_restore_status(void) {

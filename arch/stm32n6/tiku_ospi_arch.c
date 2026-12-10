@@ -161,6 +161,9 @@ typedef struct {
 
 static uint8_t ospi_ready;
 static uint8_t ospi_mmap;
+/* Holds taken by tiku_ospi_window_hold(); the window stays mapped while
+ * non-zero. */
+static uint8_t ospi_hold;
 static unsigned long ospi_clock_hz_value;
 
 static tiku_ospi_err_t ospi_mmap_disable_internal(void);
@@ -973,6 +976,11 @@ static tiku_ospi_err_t ospi_mmap_disable_internal(void) {
     if (!ospi_mmap) {
         return TIKU_OSPI_OK;
     }
+    /* Every way the window comes down passes here, so this one check keeps
+     * it mapped for a holder (an inference reading the NOR). */
+    if (ospi_hold != 0U) {
+        return TIKU_OSPI_ERR_BUSY;
+    }
 
     TIKU_REG32(STM32N6_XSPI_CR) |= STM32N6_XSPI_CR_ABORT;
     if (!ospi_wait(STM32N6_XSPI_CR, STM32N6_XSPI_CR_ABORT, 0,
@@ -1018,6 +1026,31 @@ tiku_ospi_err_t tiku_ospi_mmap_enable(void) {
 
 tiku_ospi_err_t tiku_ospi_mmap_disable(void) {
     return ospi_mmap_disable_internal();
+}
+
+tiku_ospi_err_t tiku_ospi_window_hold(void) {
+    if (!ospi_ready) {
+        return TIKU_OSPI_ERR_STATE;
+    }
+    if (ospi_hold == UINT8_MAX) {
+        return TIKU_OSPI_ERR_STATE;
+    }
+    tiku_ospi_err_t rc = tiku_ospi_mmap_enable();
+    if (rc != TIKU_OSPI_OK) {
+        return rc;
+    }
+    ospi_hold++;
+    return TIKU_OSPI_OK;
+}
+
+void tiku_ospi_window_release(void) {
+    if (ospi_hold != 0U) {
+        ospi_hold--;
+    }
+}
+
+int tiku_ospi_window_held(void) {
+    return ospi_hold != 0U ? 1 : 0;
 }
 
 unsigned long tiku_ospi_clock_hz(void) {

@@ -63,7 +63,9 @@ static int nvmr_bits_only_clear(const uint8_t *cur, const uint8_t *new_,
  * @param off  Byte offset into the region
  * @param src  Source bytes
  * @param len  Byte count
- * @return 0 on success, -1 on a bad range or a flash failure
+ * @return 0 on success; TIKU_NVM_WRITE_BUSY, with nothing written, while the
+ *         NOR window is held (an NPU inference is reading it); -1 on a bad
+ *         range or a flash failure
  * @note Call inside the NVM window; tiku_tier_nvm_write() opens it.
  */
 static int region_write(tiku_nvm_backend_t *be, size_t off,
@@ -84,9 +86,17 @@ static int region_write(tiku_nvm_backend_t *be, size_t off,
 
     /* Indirect commands cannot run while the window is mapped, so it comes
      * down once for the whole call rather than per sector. */
-    if (tiku_ospi_mmap_disable() != TIKU_OSPI_OK) {
-        NVMR_DBG("nvmr: mmap_disable failed\n");
-        return -1;
+    {
+        tiku_ospi_err_t mrc = tiku_ospi_mmap_disable();
+
+        if (mrc == TIKU_OSPI_ERR_BUSY) {
+            NVMR_DBG("nvmr: window held, write refused\n");
+            return TIKU_NVM_WRITE_BUSY;
+        }
+        if (mrc != TIKU_OSPI_OK) {
+            NVMR_DBG("nvmr: mmap_disable failed\n");
+            return -1;
+        }
     }
 
     end = off + len;

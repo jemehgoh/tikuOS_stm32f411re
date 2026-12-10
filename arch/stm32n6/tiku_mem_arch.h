@@ -83,10 +83,32 @@ void tiku_mem_arch_nvm_flush(void);
  * otherwise erases the four mirror sectors and programs the image, then the
  * header.
  *
- * @return 0 when the mirror matches the region, -1 when the XSPI is not
- *         ready, the region is larger than the mirror, or a step fails
+ * While the NOR window is held (tiku_ospi_window_hold(), during an NPU
+ * inference) a flush that would erase is put off instead and reports 0;
+ * tiku_mem_arch_nvm_flush_deferred() does it once the hold is dropped.
+ *
+ * @return 0 when the mirror matches the region or the flush was put off, -1
+ *         when the XSPI is not ready, the region is larger than the mirror,
+ *         or a step fails
  */
 int tiku_mem_arch_nvm_flush_status(void);
+
+/**
+ * @brief Do a flush that was put off while the NOR window was held.
+ *
+ * Call after dropping a hold.  Does nothing when no flush is pending or the
+ * window is still held.  A failed flush stays pending.
+ *
+ * @return 0, or -1 when the flush failed
+ */
+int tiku_mem_arch_nvm_flush_deferred(void);
+
+/**
+ * @brief Report whether a put-off flush is waiting.
+ *
+ * @return 1 while a flush is pending
+ */
+int tiku_mem_arch_nvm_flush_is_pending(void);
 
 /**
  * @brief What the boot-time mirror restore found.

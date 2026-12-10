@@ -28,6 +28,8 @@ typedef enum {
     TIKU_OSPI_ERR_ID,       /**< the device answered with a wrong identity */
     TIKU_OSPI_ERR_PROGRAM,  /**< the device reported erase/program failure */
     TIKU_OSPI_ERR_STATE,    /**< called before a successful init           */
+    TIKU_OSPI_ERR_BUSY,     /**< the window is held mapped (see
+                                 tiku_ospi_window_hold())                  */
 } tiku_ospi_err_t;
 
 /** @brief Identity read from the octal-SPI NOR device. */
@@ -158,9 +160,38 @@ tiku_ospi_err_t tiku_ospi_mmap_enable(void);
 /**
  * @brief Abort and disable the OPI DTR memory-mapped window.
  *
- * @return TIKU_OSPI_OK, or an error
+ * @return TIKU_OSPI_OK; TIKU_OSPI_ERR_BUSY while the window is held, leaving
+ *         it mapped; or another error
  */
 tiku_ospi_err_t tiku_ospi_mmap_disable(void);
+
+/**
+ * @brief Keep the window mapped until the matching release.
+ *
+ * While any hold is taken, nothing may take the window down: tiku_ospi_mmap_
+ * disable() and every indirect command (read, program, erase, read-id) return
+ * TIKU_OSPI_ERR_BUSY without touching the controller.  The NPU takes a hold
+ * for each inference, because it reads weights from the window and an XIP
+ * model's code runs from it.  Holds nest.  Thread context only.
+ *
+ * @return TIKU_OSPI_OK with the window mapped; TIKU_OSPI_ERR_STATE before a
+ *         successful init; or the error from mapping a window that was down
+ *         (no hold is taken then)
+ */
+tiku_ospi_err_t tiku_ospi_window_hold(void);
+
+/**
+ * @brief Drop one hold taken by tiku_ospi_window_hold().  A release with no
+ *        hold taken does nothing.
+ */
+void tiku_ospi_window_release(void);
+
+/**
+ * @brief Report whether the window is held.
+ *
+ * @return 1 while at least one hold is taken
+ */
+int tiku_ospi_window_held(void);
 
 /**
  * @brief Report the clock the flash is being driven at.
