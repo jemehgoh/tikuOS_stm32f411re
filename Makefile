@@ -1268,12 +1268,33 @@ CFLAGS += -ffunction-sections -fdata-sections
 TIKU_TIER_SRAM_MIN ?= 262144
 CFLAGS += -DTIKU_TIER_SRAM_MIN=$(TIKU_TIER_SRAM_MIN)
 CFLAGS += -DTIKU_TIER_SRAM_DERIVED=1
+# TIKU_NPU_EXEC_PSRAM=1 puts a COPY-mode model's working RAM (its code, data
+# and epoch-controller blob buffer, about 317 KB for the COCO model) in a 1 MB
+# executable slot at the top of the PSRAM instead of the NPU's SRAM
+# reservation, falling back to SRAM when the PSRAM is not up.  It takes 1 MB
+# from the PSRAM tier and makes that slot its own MPU region (see
+# tiku_hspi_arch.h).  It needs both the NPU and the PSRAM driver; 0 leaves
+# the PSRAM layout and the load path as before.
+TIKU_NPU_EXEC_PSRAM ?= 1
 # Reserved Neural-ART workspace.  The reservation is an STM32N6 NPU build
 # property, not a generic memory-tier setting.  The linker still consumes the
 # reservation symbol only for NPU-enabled builds.
+#
+# Its default follows where a model's working RAM goes.  With the PSRAM slot
+# the reservation holds only the activation pools (npuRAM4-6, 0x34270000 to
+# 0x343C0000, 0x150000 bytes), and the 448 KB below it stays in the general
+# SRAM tier.  Without it the reservation also holds the working RAM at its
+# base (0x34200000, 0x1c0000 bytes).  Either value can be overridden.
+ifeq ($(TIKU_NPU_ENABLE)$(TIKU_DRV_HSPI_ENABLE)$(TIKU_NPU_EXEC_PSRAM),111)
+TIKU_NPU_SRAM_RESERVE_SIZE ?= 1376256  # 0x150000 bytes
+else
 TIKU_NPU_SRAM_RESERVE_SIZE ?= 1835008  # 0x1c0000 bytes
+endif
 ifeq ($(TIKU_NPU_ENABLE),1)
 CFLAGS += -DTIKU_NPU_SRAM_RESERVE_SIZE=$(TIKU_NPU_SRAM_RESERVE_SIZE)
+endif
+ifeq ($(TIKU_NPU_ENABLE)$(TIKU_DRV_HSPI_ENABLE),11)
+CFLAGS += -DTIKU_NPU_EXEC_PSRAM=$(TIKU_NPU_EXEC_PSRAM)
 endif
 
 else ifeq ($(TIKU_PLATFORM),ra8p1)

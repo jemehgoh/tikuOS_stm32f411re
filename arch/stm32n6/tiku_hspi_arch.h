@@ -34,6 +34,7 @@
 #error "tiku_hspi_arch: build with TIKU_DRV_HSPI_ENABLE=1 (the DK's default)"
 #endif
 
+#include <stddef.h>
 #include <stdint.h>
 
 /** @brief Result of a PSRAM operation. */
@@ -75,22 +76,47 @@ typedef struct {
 /* PSRAM layout of the 32 MB device:
  *
  *   0x0000000  frame slot   4 MB  fixed DMA buffers: LTDC layers, DCMIPP targets
- *   0x0400000  tier        28 MB  TIKU_MEM_PSRAM, attached at boot
+ *   0x0400000  tier        27 MB  TIKU_MEM_PSRAM, attached at boot
+ *   0x1F00000  NPU slot     1 MB  Neural-ART working RAM, executable
  *
- * Growing the frame slot is this one constant; the tier takes the rest.  The
- * slot is used only through TIKU_HSPI_MMAP_BASE + TIKU_HSPI_FRAME_ADDR, and
- * each user asserts its buffers fit in TIKU_HSPI_FRAME_BYTES. */
+ * Growing the frame slot is one constant; the tier takes the rest.  The slot
+ * is used only through TIKU_HSPI_MMAP_BASE + TIKU_HSPI_FRAME_ADDR, and each
+ * user asserts its buffers fit in TIKU_HSPI_FRAME_BYTES.
+ *
+ * The NPU slot exists only with TIKU_NPU_EXEC_PSRAM=1 (the Makefile's default
+ * on a build with both the NPU and this driver); without it the tier runs to
+ * the end of the device, 28 MB, as before.  It is its own MPU region, the one
+ * part of the window that is not execute-never, because a COPY-mode model
+ * installs its code there; see tiku_hspi_npu_slot().  The tier never hands
+ * the slot out. */
+#ifndef TIKU_NPU_EXEC_PSRAM
+#define TIKU_NPU_EXEC_PSRAM         0
+#endif
+#ifndef TIKU_HSPI_NPU_BYTES
+#if TIKU_NPU_EXEC_PSRAM
+#define TIKU_HSPI_NPU_BYTES         (1UL * 1024UL * 1024UL)
+#else
+#define TIKU_HSPI_NPU_BYTES         0UL
+#endif
+#endif
 #define TIKU_HSPI_FRAME_ADDR        0x0000000UL
 #define TIKU_HSPI_FRAME_BYTES       (4UL * 1024UL * 1024UL)
 #define TIKU_HSPI_TIER_ADDR         (TIKU_HSPI_FRAME_ADDR + TIKU_HSPI_FRAME_BYTES)
-#define TIKU_HSPI_TIER_BYTES        (TIKU_HSPI_SIZE_BYTES - TIKU_HSPI_TIER_ADDR)
+#define TIKU_HSPI_NPU_ADDR          (TIKU_HSPI_SIZE_BYTES - TIKU_HSPI_NPU_BYTES)
+#define TIKU_HSPI_TIER_BYTES        (TIKU_HSPI_NPU_ADDR - TIKU_HSPI_TIER_ADDR)
+
+/** @brief Last byte of the execute-never window region, below the NPU slot. */
+#define TIKU_HSPI_WINDOW_LIMIT      (TIKU_HSPI_MMAP_BASE + TIKU_HSPI_NPU_ADDR - 1UL)
 
 _Static_assert((TIKU_HSPI_FRAME_ADDR % 4096UL) == 0U,
                "hspi frame slot must be 4 KB aligned");
 _Static_assert((TIKU_HSPI_TIER_ADDR % 4096UL) == 0U,
                "hspi tier must be 4 KB aligned");
-_Static_assert(TIKU_HSPI_TIER_ADDR < TIKU_HSPI_SIZE_BYTES,
-               "hspi frame slot leaves no room for the tier");
+_Static_assert((TIKU_HSPI_NPU_BYTES % 4096UL) == 0U,
+               "hspi NPU slot must be a multiple of 4 KB");
+_Static_assert(TIKU_HSPI_NPU_BYTES < TIKU_HSPI_SIZE_BYTES &&
+                   TIKU_HSPI_TIER_ADDR < TIKU_HSPI_NPU_ADDR,
+               "hspi frame and NPU slots leave no room for the tier");
 
 /**
  * @brief Bring up XSPI1, its pins and the VDDIO2 pads, program the device's
@@ -102,8 +128,11 @@ _Static_assert(TIKU_HSPI_TIER_ADDR < TIKU_HSPI_SIZE_BYTES,
  * TIKU_HSPI_OK without touching the hardware.
  *
  * Enables the MPU (PRIVDEFENA: the rest of the map is unchanged) with region
- * TIKU_MPU_REGION_HSPI over the 32 MB window, execute-never: write-back on
- * success, Device on failure, so a dead aperture is never speculated into.
+ * TIKU_MPU_REGION_HSPI over the window up to TIKU_HSPI_WINDOW_LIMIT (all 32 MB
+ * without the NPU slot), execute-never: write-back on success, Device on
+ * failure, so a dead aperture is never speculated into.  With the NPU slot,
+ * region TIKU_MPU_REGION_HSPI_NPU covers it with the same attribute, and is
+ * executable only while that attribute is cacheable.
  * Region TIKU_MPU_REGION_HSPI_GUARD makes the rest of the XSPI1 aperture
  * (0x92000000-0x9FFFFFFF) Device, execute-never.
  *
@@ -260,6 +289,27 @@ tiku_hspi_err_t tiku_hspi_boot_status(void);
  * @return 1 when attached over TIKU_HSPI_TIER_ADDR, else 0
  */
 int tiku_hspi_tier_attached(void);
+
+/**
+ * @brief Report the executable NPU slot, when the CPU can run code from it.
+ *
+ * A COPY-mode Neural-ART model installs its code, data and epoch-controller
+ * blobs here (TIKU_NPU_EXEC_PSRAM).  Succeeds only while the driver is ready,
+ * the window is up and its cache mode is not OFF; the slot is execute-never
+ * whenever its memory attribute is Device.
+ *
+ * @param base   Receives the slot's mapped address (32-byte aligned)
+ * @param bytes  Receives its size
+ * @return 0, or -1 when there is no slot (built without TIKU_NPU_EXEC_PSRAM),
+ *         the driver is not ready or its window is down, the cache mode is
+ *         OFF, or an argument is NULL
+ * @note Do not take the window down (tiku_hspi_mmap_disable()) or set the
+ *       cache mode to OFF while a model is installed in the slot: the CPU
+ *       would fault fetching its code.  Mode-register commands are safe for
+ *       the CPU, since they run with interrupts masked, but they stall the
+ *       NPU's reads of the slot for their duration, like any bus master.
+ */
+int tiku_hspi_npu_slot(uintptr_t *base, size_t *bytes);
 
 /**
  * @brief Report the clock the PSRAM is being driven at.

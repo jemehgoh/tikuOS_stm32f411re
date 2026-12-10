@@ -74,6 +74,14 @@ int tiku_npu_llaton_test_reserve_resources(uint32_t exec_size,
     defined(TIKU_NPU_LIFECYCLE_TEST_ENABLE)
 #define TIKU_NPU_LLATON_TEST_MAX_FIXED_REGIONS 10u
 
+/* Where the next load may put a model's working RAM.  AUTO is the production
+ * rule (the PSRAM slot when the build has one and it is up, else the NPU SRAM
+ * reservation); SRAM pins the SRAM path on a board whose PSRAM is up. */
+enum {
+    TIKU_NPU_LLATON_PLACE_AUTO = 0,
+    TIKU_NPU_LLATON_PLACE_SRAM
+};
+
 typedef struct {
     uintptr_t exec_addr;
     uintptr_t ext_addr;
@@ -81,6 +89,7 @@ typedef struct {
     size_t fixed_size[TIKU_NPU_LLATON_TEST_MAX_FIXED_REGIONS];
     size_t root_used;
     uint8_t exec_active;
+    uint8_t exec_in_psram;
     uint8_t ext_active;
     uint8_t fixed_count;
     uint8_t fixed_active_count;
@@ -88,6 +97,9 @@ typedef struct {
 
 unsigned tiku_npu_llaton_test_ext_ram_reserve_attempts(void);
 unsigned tiku_npu_llaton_test_install_calls(void);
+void tiku_npu_llaton_test_set_exec_placement(int placement);
+/* 1 when a load right now would be offered the PSRAM slot, else 0. */
+int tiku_npu_llaton_test_exec_psram_available(void);
 int tiku_npu_llaton_test_release_resources(void);
 int tiku_npu_llaton_test_get_resource_trace(
     tiku_npu_llaton_resource_trace_t *out);
@@ -123,6 +135,7 @@ typedef struct {
     size_t root_used;
     uint8_t runtime_initialized;
     uint8_t exec_active;
+    uint8_t exec_in_psram;
     uint8_t ext_active;
     uint8_t fixed_count;
     uint8_t fixed_active_count;

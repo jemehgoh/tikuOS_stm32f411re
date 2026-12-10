@@ -11,11 +11,13 @@
  * window.  H2: tiku_hspi_read()/tiku_hspi_write() through the window.  H3: a
  * successful init makes the window write-back cacheable with MPU region
  * TIKU_MPU_REGION_HSPI (execute-never); a failed one makes it Device, so the
- * CPU never speculates into a dead aperture.  H5: tiku_hspi_attach(), called
- * at boot, also hands the tier region to the tier allocator as
- * TIKU_MEM_PSRAM.  H6: TIKU_HSPI_FAULT_INJECT (test builds only) forces each
- * kind of init failure, to prove the boot survives with the tier absent and
- * the window Device.
+ * CPU never speculates into a dead aperture.  With TIKU_NPU_EXEC_PSRAM the
+ * top 1 MB is its own region, TIKU_MPU_REGION_HSPI_NPU, executable while
+ * cacheable: a COPY-mode Neural-ART model installs its code there.  H5:
+ * tiku_hspi_attach(), called at boot, also hands the tier region to the tier
+ * allocator as TIKU_MEM_PSRAM.  H6: TIKU_HSPI_FAULT_INJECT (test builds only)
+ * forces each kind of init failure, to prove the boot survives with the tier
+ * absent and the window Device.
  *
  * Write-back means dirty PSRAM lines can sit in the D-cache.  Whenever the
  * window goes down (indirect mode-register commands, mmap_disable), the
@@ -165,13 +167,27 @@ static void hspi_irq_restore(uint32_t primask) {
     __asm__ volatile ("msr primask, %0" :: "r" (primask) : "memory");
 }
 
-/** @brief Program the window's region with one memory attribute. */
+/**
+ * @brief Program the window's regions with one memory attribute.
+ *
+ * Everything below the NPU slot is execute-never.  The slot (when there is
+ * one) gets the same attribute but is executable unless that attribute is
+ * Device: code fetched speculatively from a Device aperture could reach a
+ * controller that is down.  Region 0 ends where region 2 begins, since PMSAv8
+ * regions must not overlap.
+ */
 static int hspi_region(uint8_t attr) {
-    return tiku_stm32n6_mpu_region_set(TIKU_MPU_REGION_HSPI,
-                                       TIKU_HSPI_MMAP_BASE,
-                                       TIKU_HSPI_MMAP_BASE +
-                                           TIKU_HSPI_SIZE_BYTES - 1UL,
-                                       attr, 1);
+    int rc = tiku_stm32n6_mpu_region_set(TIKU_MPU_REGION_HSPI,
+                                         TIKU_HSPI_MMAP_BASE,
+                                         TIKU_HSPI_WINDOW_LIMIT, attr, 1);
+#if TIKU_HSPI_NPU_BYTES
+    rc |= tiku_stm32n6_mpu_region_set(TIKU_MPU_REGION_HSPI_NPU,
+                                      TIKU_HSPI_MMAP_BASE + TIKU_HSPI_NPU_ADDR,
+                                      TIKU_HSPI_MMAP_BASE +
+                                          TIKU_HSPI_SIZE_BYTES - 1UL,
+                                      attr, attr == TIKU_MPU_ATTR_DEVICE);
+#endif
+    return rc;
 }
 
 static uint8_t hspi_cache_attr(tiku_hspi_cache_t mode) {
@@ -784,6 +800,22 @@ tiku_hspi_err_t tiku_hspi_mmap_disable(void) {
         hspi_irq_restore(primask);
     }
     return rc;
+}
+
+int tiku_hspi_npu_slot(uintptr_t *base, size_t *bytes) {
+#if TIKU_HSPI_NPU_BYTES
+    if (base == NULL || bytes == NULL || !hspi_ready || !hspi_mpu_on ||
+        !hspi_mmap || hspi_cache == TIKU_HSPI_CACHE_OFF) {
+        return -1;
+    }
+    *base = TIKU_HSPI_MMAP_BASE + TIKU_HSPI_NPU_ADDR;
+    *bytes = TIKU_HSPI_NPU_BYTES;
+    return 0;
+#else
+    (void)base;
+    (void)bytes;
+    return -1;
+#endif
 }
 
 int tiku_hspi_tier_attached(void) {
