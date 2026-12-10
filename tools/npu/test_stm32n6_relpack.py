@@ -54,6 +54,57 @@ class RawRelpackTests(unittest.TestCase):
             self.assertIn("TIKU_NPU_MODEL_FILE_PARAMS_PTR 0U",
                           header.read_text())
 
+    def _run_cli(self, directory: str, *extra: str) -> dict:
+        output_root = Path(directory) / "data" / "npu"
+        header = Path(directory) / "tiku_n6_model_manifest.h"
+        subprocess.run(
+            [sys.executable, str(SCRIPT), str(MODEL),
+             "--output-root", str(output_root), "--name", "network_rel.bin",
+             "--manifest-header", str(header), *extra],
+            cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        return json.loads(
+            (output_root / "network_rel.bin.manifest.json").read_text())
+
+    def test_manifest_records_xip_mode_and_sizes(self) -> None:
+        xip, copy = relpack.exec_ram_sizes(self.image)
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = self._run_cli(directory)
+        self.assertEqual(manifest["mode"], "XIP")
+        self.assertEqual(manifest["exec_ram_xip"], xip)
+        self.assertEqual(manifest["exec_ram_copy"], copy)
+        # The deployed COCO model, as the firmware reported it on the DK.
+        if len(self.image) == 3566072:
+            self.assertEqual((xip, copy), (308992, 317400))
+
+    def test_copy_mode_is_recorded(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = self._run_cli(directory, "--mode", "copy")
+        self.assertEqual(manifest["mode"], "COPY")
+
+    def _with_readonly_relocation(self) -> bytes:
+        image = bytearray(self.image)
+        words = struct.unpack_from("<26I", image, 0)
+        rel_start = words[9] & 0x0FFFFFFF
+        self.assertLess(rel_start, words[10] & 0x0FFFFFFF,
+                        "fixture model has no relocation sites")
+        site = struct.unpack_from("<I", image, rel_start)[0]
+        struct.pack_into("<I", image, rel_start,
+                         relpack.RELOC_FLASH_CLASS | (site & 0x0FFFFFFF))
+        return bytes(image)
+
+    def test_readonly_relocation_is_rejected_for_xip(self) -> None:
+        image = self._with_readonly_relocation()
+        with self.assertRaisesRegex(ValueError, "XIP install would fail"):
+            relpack.validate(image)
+        self.assertEqual(relpack.validate(image, "copy")["bytes"], len(image))
+
+    def test_zero_working_ram_is_rejected(self) -> None:
+        image = bytearray(self.image)
+        struct.pack_into("<I", image, 6 * 4,
+                         struct.unpack_from("<I", image, 6 * 4)[0] & 0xF0000000)
+        with self.assertRaisesRegex(ValueError, "no working RAM"):
+            relpack.validate(bytes(image))
+
     def test_split_image_is_rejected(self) -> None:
         image = bytearray(self.image)
         struct.pack_into("<I", image, 12 * 4, 0)
