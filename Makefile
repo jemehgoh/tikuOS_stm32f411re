@@ -1268,13 +1268,13 @@ CFLAGS += -ffunction-sections -fdata-sections
 TIKU_TIER_SRAM_MIN ?= 262144
 CFLAGS += -DTIKU_TIER_SRAM_MIN=$(TIKU_TIER_SRAM_MIN)
 CFLAGS += -DTIKU_TIER_SRAM_DERIVED=1
-# TIKU_NPU_EXEC_PSRAM=1 puts a COPY-mode model's working RAM (its code, data
-# and epoch-controller blob buffer, about 317 KB for the COCO model) in a 1 MB
-# executable slot at the top of the PSRAM instead of the NPU's SRAM
-# reservation, falling back to SRAM when the PSRAM is not up.  It takes 1 MB
-# from the PSRAM tier and makes that slot its own MPU region (see
-# tiku_hspi_arch.h).  It needs both the NPU and the PSRAM driver; 0 leaves
-# the PSRAM layout and the load path as before.
+# TIKU_NPU_EXEC_PSRAM=1 puts an XIP-mode model's working RAM (its data, GOT,
+# .bss and epoch-controller blob buffer, about 309 KB for the COCO model) in
+# a 1 MB slot at the top of the PSRAM instead of the NPU's SRAM reservation,
+# falling back to SRAM when the PSRAM is not up.  It takes 1 MB from the
+# PSRAM tier and makes that slot its own MPU region, data only and
+# execute-never (see tiku_hspi_arch.h).  It needs both the NPU and the PSRAM
+# driver; 0 leaves the PSRAM layout and the load path as before.
 TIKU_NPU_EXEC_PSRAM ?= 1
 # Reserved Neural-ART workspace.  The reservation is an STM32N6 NPU build
 # property, not a generic memory-tier setting.  The linker still consumes the
@@ -1295,6 +1295,20 @@ CFLAGS += -DTIKU_NPU_SRAM_RESERVE_SIZE=$(TIKU_NPU_SRAM_RESERVE_SIZE)
 endif
 ifeq ($(TIKU_NPU_ENABLE)$(TIKU_DRV_HSPI_ENABLE),11)
 CFLAGS += -DTIKU_NPU_EXEC_PSRAM=$(TIKU_NPU_EXEC_PSRAM)
+endif
+# TIKU_NPU_LOAD_XIP=1 installs relocatable models in XIP mode: the CPU runs a
+# model's code in place from the NOR window, and only its data, GOT and .bss
+# (with the epoch-controller blob buffer) go in the working RAM, which then
+# needs no execute permission.  The NOR window must stay mapped while a model
+# is installed.  0 keeps the older COPY mode (code copied into the working
+# RAM), which needs executable working RAM: only with TIKU_NPU_EXEC_PSRAM=0,
+# since the PSRAM NPU slot is execute-never.
+TIKU_NPU_LOAD_XIP ?= 1
+ifeq ($(TIKU_NPU_ENABLE),1)
+CFLAGS += -DTIKU_NPU_LOAD_XIP=$(TIKU_NPU_LOAD_XIP)
+endif
+ifeq ($(TIKU_NPU_ENABLE)$(TIKU_DRV_HSPI_ENABLE)$(TIKU_NPU_EXEC_PSRAM)$(TIKU_NPU_LOAD_XIP),1110)
+$(error TIKU_NPU_LOAD_XIP=0 (COPY mode) needs executable working RAM, but the PSRAM NPU slot is execute-never; build with TIKU_NPU_EXEC_PSRAM=0 for COPY in SRAM)
 endif
 
 else ifeq ($(TIKU_PLATFORM),ra8p1)

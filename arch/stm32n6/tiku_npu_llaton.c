@@ -6,10 +6,30 @@
  *   - the N6 raw model slot       : deployed combined network_rel.bin files
  *   - tests/npu/fixtures/          : malformed/fault-injection fixtures only
  *
- * The source image is always mapped read-only through the OSPI model store. COPY
- * installation and all writable runtime relocation work happen in the
- * boot-owned NPU root arena. No TN6P envelope, EC blob address, or manual
- * relocation is used.
+ * The source image is always mapped read-only through the OSPI model store.
+ * In XIP mode (the default) the CPU runs the model's code and reads its
+ * read-only data in place in that mapping; only its data, GOT and .bss are
+ * copied, into the working RAM.  In COPY mode code and read-only data are
+ * copied too.  No TN6P envelope, EC blob address, or manual relocation is
+ * used.
+ *
+ * XIP and the NOR window.  Model code is reached only from thread context:
+ * LL_ATON_RT_RunEpochBlock() (from tiku_npu_run() and the worker),
+ * LL_ATON_RT_Init_Network()/DeInit_Network()/Reset_Network(), and the I/O
+ * buffer queries.  The NPU interrupt (tiku_npu_llaton_irq_bridge() ->
+ * ATON_STD_IRQHandler()) runs host code only: it reads the current epoch
+ * block, which holds absolute function pointers and so must sit in the
+ * relocated RW data (an XIP install refuses relocations into read-only
+ * sections), and posts the worker.  No epoch callback is registered.  So the
+ * CPU fetches from the NOR only on the thread that would also take the window
+ * down; the NPU itself reads weights from it while an inference runs.
+ *
+ * The NOR interlock: tiku_npu_run() holds the window mapped
+ * (tiku_ospi_window_hold()) until the submission ends, so no NOR writer can
+ * take it down under the NPU or the worker; writers are refused (the NVM
+ * region, xflash) or put off (the .persistent mirror flush).  Outside a run,
+ * map_nor() maps the window before each call into the model, since a writer
+ * may have left it down.
  */
 
 #include <stddef.h>
@@ -25,17 +45,32 @@
 #include "tiku_npu_llaton.h"
 #include "tiku_npu_mem.h"
 #include "tiku_cache_arch.h"
+#include "tiku_mem_arch.h"
+#include "tiku_ospi_arch.h"
 #include "tiku_stm32n6_regs.h"
 
-/* TIKU_NPU_EXEC_PSRAM puts a model's working RAM (its code, data and the
- * epoch-controller blob buffer) in the PSRAM driver's executable NPU slot,
- * falling back to the NPU SRAM reservation.  The Makefile defines it only
- * for a build with both the NPU and the PSRAM driver. */
+/* TIKU_NPU_EXEC_PSRAM puts a model's working RAM (its data, GOT, .bss and
+ * the epoch-controller blob buffer) in the PSRAM driver's NPU slot, which is
+ * data only and execute-never, falling back to the NPU SRAM reservation.
+ * The Makefile defines it only for a build with both the NPU and the PSRAM
+ * driver. */
 #if defined(TIKU_NPU_EXEC_PSRAM) && TIKU_NPU_EXEC_PSRAM
 #include "tiku_hspi_arch.h"
 #define TIKU_LLATON_EXEC_PSRAM 1
 #else
 #define TIKU_LLATON_EXEC_PSRAM 0
+#endif
+
+/* TIKU_NPU_LOAD_XIP selects the relocatable-model load mode: 1 (default)
+ * installs in XIP mode, so the working RAM holds data only and need not be
+ * executable; 0 keeps the older COPY mode, which needs executable working
+ * RAM and so only works with the working RAM in SRAM.  A model without an
+ * XIP size cannot be loaded in an XIP build. */
+#ifndef TIKU_NPU_LOAD_XIP
+#define TIKU_NPU_LOAD_XIP 1
+#endif
+#if TIKU_LLATON_EXEC_PSRAM && !TIKU_NPU_LOAD_XIP
+#error "COPY mode (TIKU_NPU_LOAD_XIP=0) needs executable working RAM; the PSRAM NPU slot is execute-never (build with TIKU_NPU_EXEC_PSRAM=0)"
 #endif
 
 #include "ll_aton_reloc_network.h"
@@ -58,6 +93,9 @@ typedef struct {
 typedef struct {
     ll_aton_reloc_info info;
     ll_aton_reloc_config config;
+    /* AI_RELOC_RT_LOAD_MODE_XIP or _COPY: fixed at bind (or by a test seam),
+     * it picks which working-RAM size applies and how load installs. */
+    uint32_t load_mode;
     NN_Instance_TypeDef instance;
     tiku_arena_t exec_arena;
     tiku_arena_t ext_arena;
@@ -130,13 +168,36 @@ void SCB_InvalidateICache_by_Addr(void *addr, int32_t size)
     __asm__ volatile ("dsb\n\tisb" ::: "memory");
 }
 
+/* The load mode this build installs models in. */
+static uint32_t build_load_mode(void)
+{
+    return TIKU_NPU_LOAD_XIP ? (uint32_t)AI_RELOC_RT_LOAD_MODE_XIP
+                             : (uint32_t)AI_RELOC_RT_LOAD_MODE_COPY;
+}
+
+/* The working RAM a model needs in the given load mode: its data, GOT and
+ * .bss (plus the epoch-controller blob buffer) for XIP, and its code and
+ * read-only data on top for COPY.  0 means the image cannot load that way. */
+static uint32_t exec_ram_bytes(const ll_aton_reloc_info *info, uint32_t mode)
+{
+    if (info == NULL) return 0u;
+    return mode == (uint32_t)AI_RELOC_RT_LOAD_MODE_XIP ? info->rt_ram_xip
+                                                       : info->rt_ram_copy;
+}
+
+static const char *load_mode_name(uint32_t mode)
+{
+    return mode == (uint32_t)AI_RELOC_RT_LOAD_MODE_XIP ? "XIP" : "COPY";
+}
+
+static int map_nor(void);
 static void tiku_llaton_worker_step(void);
 static void tiku_llaton_finish(LL_ATON_RT_RetValues_t ret);
 static void tiku_llaton_abort_submission(void);
 static uint8_t tiku_llaton_post_wake(const tiku_npu_model_t *model,
                                      uint8_t from_irq);
 static int validate_pools(const tiku_n6_model_image_t *image,
-                          const ll_aton_reloc_info *rt,
+                          const ll_aton_reloc_info *rt, uint32_t mode,
                           tiku_llaton_layout_t *layout);
 static int release_runtime_resources(void);
 static int reserve_runtime_resources(void);
@@ -331,7 +392,7 @@ static int validate_runtime_intervals(const tiku_llaton_layout_t *layout,
  * nothing from the root, so the ext RAM starts at its base and the fixed pools
  * may start there too. */
 static int validate_dynamic_plan(const tiku_llaton_layout_t *layout,
-                                 const ll_aton_reloc_info *rt,
+                                 const ll_aton_reloc_info *rt, uint32_t mode,
                                  int exec_in_psram)
 {
     uintptr_t root_start;
@@ -341,11 +402,12 @@ static int validate_dynamic_plan(const tiku_llaton_layout_t *layout,
     uintptr_t cursor;
     size_t exec_span;
     size_t ext_span = 0u;
+    uint32_t exec_bytes = exec_ram_bytes(rt, mode);
     int rc;
 
-    if (layout == NULL || rt == NULL || rt->rt_ram_copy == 0u ||
+    if (layout == NULL || rt == NULL || exec_bytes == 0u ||
         !root_interval(&root_start, &root_end) ||
-        !round_up_size((size_t)rt->rt_ram_copy, 32u, &exec_span)) {
+        !round_up_size((size_t)exec_bytes, 32u, &exec_span)) {
         return TIKU_NPU_ERR_CAPACITY;
     }
     if (exec_in_psram) {
@@ -370,7 +432,7 @@ static int validate_dynamic_plan(const tiku_llaton_layout_t *layout,
         }
     }
     rc = validate_runtime_intervals(layout, exec_addr,
-                                    (size_t)rt->rt_ram_copy, ext_addr,
+                                    (size_t)exec_bytes, ext_addr,
                                     (size_t)rt->ext_ram_sz, exec_in_psram);
     if (rc != TIKU_NPU_OK) return rc;
 
@@ -392,7 +454,7 @@ static int validate_dynamic_plan(const tiku_llaton_layout_t *layout,
  * otherwise the NPU SRAM root.  *exec_in_psram (optional) receives the choice.
  * Load repeats this, so a slot that went away since bind is noticed. */
 static int plan_exec_placement(const tiku_llaton_layout_t *layout,
-                               const ll_aton_reloc_info *rt,
+                               const ll_aton_reloc_info *rt, uint32_t mode,
                                int *exec_in_psram)
 {
     uintptr_t slot_base;
@@ -401,14 +463,14 @@ static int plan_exec_placement(const tiku_llaton_layout_t *layout,
     int rc;
 
     if (slot_up) {
-        rc = validate_dynamic_plan(layout, rt, 1);
+        rc = validate_dynamic_plan(layout, rt, mode, 1);
         if (rc == TIKU_NPU_OK) {
             if (exec_in_psram != NULL) *exec_in_psram = 1;
             return rc;
         }
     }
     if (exec_in_psram != NULL) *exec_in_psram = 0;
-    rc = validate_dynamic_plan(layout, rt, 0);
+    rc = validate_dynamic_plan(layout, rt, mode, 0);
 #if TIKU_LLATON_EXEC_PSRAM
     if (rc != TIKU_NPU_OK) {
         TIKU_PRINTF("npu: no room for exec RAM (psram slot %s, sram plan "
@@ -834,8 +896,8 @@ static int cache_io(const NN_Instance_TypeDef *instance,
 
 static int validate_pool_intervals(
     const tiku_llaton_pool_descriptors_t *descriptors,
-    const ll_aton_reloc_info *rt, uintptr_t npu_begin, uintptr_t npu_end,
-    tiku_llaton_layout_t *layout)
+    const ll_aton_reloc_info *rt, uint32_t mode, uintptr_t npu_begin,
+    uintptr_t npu_end, tiku_llaton_layout_t *layout)
 {
     uint8_t seen_relative[2] = { 0u, 0u };
     unsigned i;
@@ -925,13 +987,32 @@ static int validate_pool_intervals(
     }
     if (layout != NULL) {
         sort_fixed_intervals(layout);
-        return plan_exec_placement(layout, rt, NULL);
+        return plan_exec_placement(layout, rt, mode, NULL);
     }
     return TIKU_NPU_OK;
 }
 
+/* Whether an installed instance runs the way it was asked to: in XIP mode the
+ * runtime state carries the XIP flag and the code base is the model file in
+ * the NOR itself; in COPY mode neither holds. */
+static int installed_in_mode(const NN_Instance_TypeDef *instance,
+                             uint32_t mode, uintptr_t file_ptr)
+{
+    const struct ai_reloc_rt_ctx *ctx;
+    int xip;
+
+    if (instance == NULL || instance->exec_state.inst_reloc == 0u) return 0;
+    ctx = (const struct ai_reloc_rt_ctx *)(uintptr_t)
+              instance->exec_state.inst_reloc;
+    xip = (ctx->state & AI_RELOC_RT_STATE_XIP_MODE) != 0u;
+    if (mode == (uint32_t)AI_RELOC_RT_LOAD_MODE_XIP) {
+        return xip && (uintptr_t)ctx->rom_addr == file_ptr;
+    }
+    return !xip && (uintptr_t)ctx->rom_addr != file_ptr;
+}
+
 static int validate_pools(const tiku_n6_model_image_t *image,
-                          const ll_aton_reloc_info *rt,
+                          const ll_aton_reloc_info *rt, uint32_t mode,
                           tiku_llaton_layout_t *layout)
 {
     const uint8_t *source;
@@ -973,8 +1054,8 @@ static int validate_pools(const tiku_n6_model_image_t *image,
                                    params_start, rel_start, params_length,
                                    &descriptors);
     if (rc != TIKU_NPU_OK) return rc;
-    return validate_pool_intervals(&descriptors, rt, npu_begin, npu_end,
-                                   layout);
+    return validate_pool_intervals(&descriptors, rt, mode, npu_begin,
+                                   npu_end, layout);
 }
 
 #if defined(TIKU_NPU_POOL_TEST_ENABLE)
@@ -996,8 +1077,10 @@ int tiku_npu_llaton_test_validate_pools(const void *image, size_t length,
     model_image.params_bytes = params_length;
     info.params_off = params_offset;
     info.ext_ram_sz = ext_ram_size;
+    /* One size for both modes, so the seam behaves the same in either. */
+    info.rt_ram_xip = 0x200u;
     info.rt_ram_copy = 0x200u;
-    return validate_pools(&model_image, &info, &layout);
+    return validate_pools(&model_image, &info, build_load_mode(), &layout);
 }
 
 int tiku_npu_llaton_test_materialize_pools(const void *image, size_t length,
@@ -1029,9 +1112,10 @@ int tiku_npu_llaton_test_materialize_pools(const void *image, size_t length,
     model_image.params_bytes = params_length;
     info.params_off = params_offset;
     info.ext_ram_sz = ext_ram_size;
+    info.rt_ram_xip = exec_ram_size;
     info.rt_ram_copy = exec_ram_size;
 
-    rc = validate_pools(&model_image, &info, &layout);
+    rc = validate_pools(&model_image, &info, build_load_mode(), &layout);
     if (rc != TIKU_NPU_OK) return rc;
     rc = resolve_parameter_span(model_image.file_ptr, model_image.file_bytes,
                                 model_image.file_params_ptr,
@@ -1043,6 +1127,7 @@ int tiku_npu_llaton_test_materialize_pools(const void *image, size_t length,
     }
 
     ll_state.info = info;
+    ll_state.load_mode = build_load_mode();
     ll_state.layout = layout;
     ll_state.file_params_ptr = resolved_params;
     return reserve_runtime_resources();
@@ -1114,6 +1199,8 @@ static int reserve_runtime_resources(void)
     int rc;
     int exec_in_psram = 0;
     uintptr_t ext_addr = 0u;
+    const uint32_t exec_bytes =
+        exec_ram_bytes(&ll_state.info, ll_state.load_mode);
 
     if (ll_state.exec_arena.active || ll_state.ext_arena.active ||
         ll_state.fixed_arena_count != 0u) {
@@ -1128,7 +1215,7 @@ static int reserve_runtime_resources(void)
      * allocation transaction safe for test seams and stale-state failures,
      * and fixes where the working RAM goes for this load. */
     rc = plan_exec_placement(&ll_state.layout, &ll_state.info,
-                             &exec_in_psram);
+                             ll_state.load_mode, &exec_in_psram);
     if (rc != TIKU_NPU_OK) return rc;
     if (tiku_stm32n6_npu_mem_reset() != TIKU_MEM_OK) {
         return TIKU_NPU_ERR_STATE;
@@ -1143,17 +1230,16 @@ static int reserve_runtime_resources(void)
     ll_state.exec_in_psram = 0u;
     memset(&ll_state.config, 0, sizeof(ll_state.config));
 
-    /* LL-ATON requires the executable base to be 8-byte aligned.  The
+    /* LL-ATON requires the working RAM base to be 8-byte aligned.  The
      * allocator rounds the carved capacity to its platform alignment, so the
-     * requested COPY size itself does not need to be a multiple of eight. */
-    if (ll_state.info.rt_ram_copy == 0u ||
-        (uint32_t)(tiku_mem_arch_size_t)ll_state.info.rt_ram_copy !=
-            ll_state.info.rt_ram_copy) {
+     * requested size itself does not need to be a multiple of eight. */
+    if (exec_bytes == 0u ||
+        (uint32_t)(tiku_mem_arch_size_t)exec_bytes != exec_bytes) {
         return TIKU_NPU_ERR_CAPACITY;
     }
 
-    // Backing for the executable arena: the PSRAM slot (nothing is taken from
-    // the root), or an allocation from the root arena.
+    // Backing for the working-RAM arena: the PSRAM slot (nothing is taken
+    // from the root), or an allocation from the root arena.
     void *backing;
     if (exec_in_psram) {
         uintptr_t slot_base;
@@ -1165,16 +1251,16 @@ static int reserve_runtime_resources(void)
         backing = (void *)slot_base;
     } else {
         backing = tiku_stm32n6_npu_mem_alloc(
-            (tiku_mem_arch_size_t)ll_state.info.rt_ram_copy, 32u);
+            (tiku_mem_arch_size_t)exec_bytes, 32u);
         if (backing == NULL) {
             return TIKU_NPU_ERR_CAPACITY;
         }
     }
 
-    // Setup executable arena with allocated resources
+    // Set up the working-RAM arena on that backing
     rc = (int)tiku_arena_create_raw(
         &ll_state.exec_arena, (uint8_t *)backing,
-        (tiku_mem_arch_size_t)ll_state.info.rt_ram_copy);
+        (tiku_mem_arch_size_t)exec_bytes);
     if (rc != TIKU_MEM_OK) {
         return rollback_runtime_resources(TIKU_NPU_ERR_CAPACITY);
     }
@@ -1183,7 +1269,7 @@ static int reserve_runtime_resources(void)
     // Check arena capacity and address alignment
     uintptr_t exec_addr = (uintptr_t)ll_state.exec_arena.buf;
     if ((exec_addr & 7u) != 0u ||
-        ll_state.exec_arena.capacity < (size_t)ll_state.info.rt_ram_copy) {
+        ll_state.exec_arena.capacity < (size_t)exec_bytes) {
         return rollback_runtime_resources(TIKU_NPU_ERR_CAPACITY);
     }
 #if defined(TIKU_NPU_LIFECYCLE_TEST_ENABLE)
@@ -1222,7 +1308,7 @@ static int reserve_runtime_resources(void)
 #endif
 
     rc = validate_runtime_intervals(&ll_state.layout, exec_addr,
-                                    (size_t)ll_state.info.rt_ram_copy,
+                                    (size_t)exec_bytes,
                                     ext_addr,
                                     (size_t)ll_state.info.ext_ram_sz,
                                     exec_in_psram);
@@ -1252,11 +1338,11 @@ static int reserve_runtime_resources(void)
     /* Publish the relocation configuration only after every child region has
      * an ownership record and the full monotonic layout is established. */
     ll_state.config.exec_ram_addr = exec_addr;
-    ll_state.config.exec_ram_size = ll_state.info.rt_ram_copy;
+    ll_state.config.exec_ram_size = exec_bytes;
     ll_state.config.ext_ram_addr = ext_addr;
     ll_state.config.ext_ram_size = ll_state.info.ext_ram_sz;
     ll_state.config.ext_param_addr = ll_state.file_params_ptr;
-    ll_state.config.mode = AI_RELOC_RT_LOAD_MODE_COPY;
+    ll_state.config.mode = ll_state.load_mode;
     return TIKU_NPU_OK;
 }
 
@@ -1274,6 +1360,7 @@ static int handle_load_runtime_error(tiku_npu_model_t *model,
 
     runtime_ready = ll_state.runtime_ready;
     if (ll_state.network_initialized) {
+        (void)map_nor();
         LL_ATON_RT_DeInit_Network(&ll_state.instance);
 #if defined(TIKU_NPU_LIFECYCLE_TEST_ENABLE)
         ll_test_network_deinit_calls++;
@@ -1356,6 +1443,7 @@ int tiku_npu_model_bind(tiku_npu_model_t *model, const char *model_ref)
 
     memset(&ll_state, 0, sizeof(ll_state));
     ll_state.runtime_ready = ll_runtime_initialized;
+    ll_state.load_mode = build_load_mode();
     ll_state.image = image;
     ll_state.file_ptr = image.file_ptr;
     ll_state.file_params_ptr = image.file_params_ptr;
@@ -1389,16 +1477,40 @@ int tiku_npu_model_bind(tiku_npu_model_t *model, const char *model_ref)
             ((uint32_t)LL_ATON_VERSION_MAJOR << 24 |
              (uint32_t)LL_ATON_VERSION_MINOR << 16 |
              (uint32_t)LL_ATON_VERSION_MICRO << 8) ||
-        ll_state.info.params_off == 0u ||
-        ll_state.info.rt_ram_copy == 0u ||
-        ll_state.info.rt_ram_copy > capacity) {
-        int bind_error =
-            rc == 0 && ll_state.info.rt_ram_copy > capacity
-                ? TIKU_NPU_ERR_CAPACITY : TIKU_NPU_ERR_HEADER;
-
+        ll_state.info.params_off == 0u) {
         TIKU_PRINTF("Invalid model info\n");
         clear_model_inspection();
-        return bind_error;
+        return TIKU_NPU_ERR_HEADER;
+    }
+    {
+        const uint32_t exec_bytes =
+            exec_ram_bytes(&ll_state.info, ll_state.load_mode);
+
+        if (exec_bytes == 0u) {
+            /* With the PSRAM slot execute-never there is no executable
+             * working RAM to fall back to COPY in. */
+            TIKU_PRINTF("npu: model has no %s working-RAM size; it cannot "
+                        "be loaded in this build\n",
+                        load_mode_name(ll_state.load_mode));
+            clear_model_inspection();
+            return TIKU_NPU_ERR_HEADER;
+        }
+        if (exec_bytes > capacity) {
+            TIKU_PRINTF("npu: %s working RAM %lu B exceeds %lu B\n",
+                        load_mode_name(ll_state.load_mode),
+                        (unsigned long)exec_bytes, (unsigned long)capacity);
+            clear_model_inspection();
+            return TIKU_NPU_ERR_CAPACITY;
+        }
+    }
+    if (ll_state.load_mode == (uint32_t)AI_RELOC_RT_LOAD_MODE_XIP &&
+        (ll_state.file_ptr & 7u) != 0u) {
+        /* XIP runs the image in place: its sections keep the file's
+         * alignment, and the installer assumes 8 bytes. */
+        TIKU_PRINTF("npu: XIP model file @0x%08lx is not 8-byte aligned\n",
+                    (unsigned long)ll_state.file_ptr);
+        clear_model_inspection();
+        return TIKU_NPU_ERR_HEADER;
     }
     rc = resolve_parameter_span(ll_state.file_ptr, ll_state.source_len,
                                 image.file_params_ptr, image.params_bytes,
@@ -1410,7 +1522,8 @@ int tiku_npu_model_bind(tiku_npu_model_t *model, const char *model_ref)
     }
     ll_state.file_params_ptr = params_ptr;
     ll_state.params_len = params_length;
-    rc = validate_pools(&ll_state.image, &ll_state.info, &ll_state.layout);
+    rc = validate_pools(&ll_state.image, &ll_state.info, ll_state.load_mode,
+                        &ll_state.layout);
     if (rc != TIKU_NPU_OK) {
         TIKU_PRINTF("Failed to validate pools with error: %d\n", rc);
         clear_model_inspection();
@@ -1444,12 +1557,16 @@ int tiku_npu_model_load(tiku_npu_model_t *model)
         return TIKU_NPU_ERR_BUSY;
     }
     if (ll_state.file_ptr == 0u || ll_state.source_len == 0u ||
-        ll_state.info.rt_ram_copy == 0u) {
+        exec_ram_bytes(&ll_state.info, ll_state.load_mode) == 0u) {
         TIKU_PRINTF("Bound model inspection state is incomplete\n");
         return TIKU_NPU_ERR_STATE;
     }
     if (!ll_state.runtime_ready) {
         TIKU_PRINTF("Runtime is not ready\n");
+        return TIKU_NPU_ERR_STATE;
+    }
+    if (!map_nor()) {
+        TIKU_PRINTF("npu: NOR window cannot be mapped\n");
         return TIKU_NPU_ERR_STATE;
     }
     rc = reserve_runtime_resources();
@@ -1459,8 +1576,9 @@ int tiku_npu_model_load(tiku_npu_model_t *model)
         return handle_load_runtime_error(model, rc);
     }
 #if TIKU_LLATON_EXEC_PSRAM
-    TIKU_PRINTF("npu: exec RAM %lu B in %s @0x%08lx\n",
-                (unsigned long)ll_state.info.rt_ram_copy,
+    TIKU_PRINTF("npu: %s exec RAM %lu B in %s @0x%08lx\n",
+                load_mode_name(ll_state.config.mode),
+                (unsigned long)ll_state.config.exec_ram_size,
                 ll_state.exec_in_psram ? "psram" : "sram",
                 (unsigned long)ll_state.config.exec_ram_addr);
 #endif
@@ -1482,13 +1600,19 @@ int tiku_npu_model_load(tiku_npu_model_t *model)
         TIKU_PRINTF("Failed to install relocatable model with error: %d\n", rc);
         return handle_load_runtime_error(model, TIKU_NPU_ERR_RUNTIME);
     }
+    if (!installed_in_mode(&ll_state.instance, ll_state.config.mode,
+                           ll_state.file_ptr)) {
+        TIKU_PRINTF("npu: model did not install in %s mode\n",
+                    load_mode_name(ll_state.config.mode));
+        return handle_load_runtime_error(model, TIKU_NPU_ERR_RUNTIME);
+    }
 
     ll_state.instance_installed = 1u;
     LL_ATON_RT_Init_Network(&ll_state.instance);
     ll_state.network_initialized = 1u;
-    /* The CPU just copied and relocated the image (including the epoch
-     * controller blobs) through the D-cache; the NPU fetches it over the bus,
-     * so push it out to SRAM before the first run. */
+    /* The CPU just copied and relocated the image's writable part
+     * (including the epoch controller blobs) through the D-cache; the NPU
+     * fetches it over the bus, so push it out before the first run. */
     tiku_stm32n6_dcache_clean(ll_state.exec_arena.buf,
                               ll_state.exec_arena.capacity);
     if (ll_state.ext_arena.active) {
@@ -1558,7 +1682,8 @@ void *tiku_npu_model_io_buffer(const tiku_npu_model_t *model, int is_output,
 
     if (model == NULL || model != ll_model || !model->container_loaded ||
         index >= (is_output ? model->io.output_count
-                            : model->io.input_count)) {
+                            : model->io.input_count) ||
+        !map_nor()) {
         return NULL;
     }
     desc = is_output
@@ -1684,6 +1809,9 @@ int tiku_npu_llaton_test_reserve_resources(uint32_t exec_size,
 
     memset(&ll_state.info, 0, sizeof(ll_state.info));
     memset(&ll_state.layout, 0, sizeof(ll_state.layout));
+    /* exec_size is the working RAM for whichever mode this build uses. */
+    ll_state.load_mode = build_load_mode();
+    ll_state.info.rt_ram_xip = exec_size;
     ll_state.info.rt_ram_copy = exec_size;
     ll_state.info.ext_ram_sz = ext_size;
     ll_state.file_params_ptr = 0u;
@@ -1712,7 +1840,7 @@ int tiku_npu_llaton_test_get_config(uintptr_t *exec_addr,
     *ext_addr = ll_state.config.ext_ram_addr;
     *ext_size = ll_state.config.ext_ram_size;
     *param_addr = ll_state.config.ext_param_addr;
-    *required_exec_size = ll_state.info.rt_ram_copy;
+    *required_exec_size = exec_ram_bytes(&ll_state.info, ll_state.load_mode);
     *requested_ext_size = ll_state.info.ext_ram_sz;
     return TIKU_NPU_OK;
 }
@@ -1791,6 +1919,24 @@ static uint8_t tiku_llaton_post_wake(const tiku_npu_model_t *model,
     return posted;
 }
 
+/* Map the NOR window before calling into the model outside a run (I/O
+ * queries, install, deinit) or reading its file.  An XIP model's code and
+ * read-only data are only reachable through it, and some NOR writers leave it
+ * down after their indirect commands (xflash, a failed mirror flush).
+ * Idempotent and cheap when it is already up. */
+static int map_nor(void)
+{
+    return tiku_ospi_mmap_enable() == TIKU_OSPI_OK;
+}
+
+/* Drop the NOR window hold taken in tiku_npu_run(), once the submission is
+ * over, then do any .persistent mirror flush that was put off meanwhile. */
+static void tiku_llaton_drop_nor_hold(void)
+{
+    tiku_ospi_window_release();
+    (void)tiku_mem_arch_nvm_flush_deferred();
+}
+
 static void tiku_llaton_abort_submission(void)
 {
     ll_state.running = 0u;
@@ -1799,6 +1945,7 @@ static void tiku_llaton_abort_submission(void)
 #if defined(TIKU_NPU_RUN_TEST_ENABLE)
     ll_run_trace.runtime_failures++;
 #endif
+    tiku_llaton_drop_nor_hold();
 }
 
 static void tiku_llaton_worker_step(void)
@@ -1872,6 +2019,9 @@ static void tiku_llaton_finish(LL_ATON_RT_RetValues_t ret)
         (void)posted;
 #endif
     }
+    /* After the post, so the owner is woken first; a put-off mirror flush
+     * (an erase) runs here, before the owner gets the CPU. */
+    tiku_llaton_drop_nor_hold();
 }
 
 int tiku_npu_run(const tiku_npu_model_t *model, const void *in[], void *out[])
@@ -1884,6 +2034,9 @@ int tiku_npu_run(const tiku_npu_model_t *model, const void *in[], void *out[])
     if (model == NULL || in == NULL || out == NULL || model != ll_model ||
         !model->container_loaded || owner == NULL)
         return TIKU_NPU_ERR_STATE;
+    if (!ll_state.running && !map_nor()) {
+        return TIKU_NPU_ERR_STATE;
+    }
     if (ll_state.running) {
         return TIKU_NPU_ERR_BUSY;
     }
@@ -1948,6 +2101,12 @@ int tiku_npu_run(const tiku_npu_model_t *model, const void *in[], void *out[])
      * writes memory behind the D-cache: push the inputs out, and leave no
      * line over an output, dirty or clean, that could be written back over
      * or read in place of what the NPU writes. */
+    /* Keep the NOR window mapped until the submission ends: the NPU reads
+     * the weights from it and the CPU runs the model's code from it (XIP).
+     * Released by tiku_llaton_finish() or tiku_llaton_abort_submission(). */
+    if (tiku_ospi_window_hold() != TIKU_OSPI_OK) {
+        return TIKU_NPU_ERR_STATE;
+    }
     tiku_prof_begin(TIKU_PROF_REGION_NPU);
     for (uint16_t i = 0u; i < model->io.input_count; i++) {
         tiku_stm32n6_dcache_clean(in_addr[i], in_len[i]);

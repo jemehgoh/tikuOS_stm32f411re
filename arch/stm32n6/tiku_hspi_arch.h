@@ -77,7 +77,7 @@ typedef struct {
  *
  *   0x0000000  frame slot   4 MB  fixed DMA buffers: LTDC layers, DCMIPP targets
  *   0x0400000  tier        27 MB  TIKU_MEM_PSRAM, attached at boot
- *   0x1F00000  NPU slot     1 MB  Neural-ART working RAM, executable
+ *   0x1F00000  NPU slot     1 MB  Neural-ART working RAM (data only)
  *
  * Growing the frame slot is one constant; the tier takes the rest.  The slot
  * is used only through TIKU_HSPI_MMAP_BASE + TIKU_HSPI_FRAME_ADDR, and each
@@ -85,10 +85,10 @@ typedef struct {
  *
  * The NPU slot exists only with TIKU_NPU_EXEC_PSRAM=1 (the Makefile's default
  * on a build with both the NPU and this driver); without it the tier runs to
- * the end of the device, 28 MB, as before.  It is its own MPU region, the one
- * part of the window that is not execute-never, because a COPY-mode model
- * installs its code there; see tiku_hspi_npu_slot().  The tier never hands
- * the slot out. */
+ * the end of the device, 28 MB, as before.  It is its own MPU region, like
+ * the rest of the window execute-never: an XIP-mode model keeps only its
+ * data there and runs its code from the NOR; see tiku_hspi_npu_slot().  The
+ * tier never hands the slot out. */
 #ifndef TIKU_NPU_EXEC_PSRAM
 #define TIKU_NPU_EXEC_PSRAM         0
 #endif
@@ -131,8 +131,8 @@ _Static_assert(TIKU_HSPI_NPU_BYTES < TIKU_HSPI_SIZE_BYTES &&
  * TIKU_MPU_REGION_HSPI over the window up to TIKU_HSPI_WINDOW_LIMIT (all 32 MB
  * without the NPU slot), execute-never: write-back on success, Device on
  * failure, so a dead aperture is never speculated into.  With the NPU slot,
- * region TIKU_MPU_REGION_HSPI_NPU covers it with the same attribute, and is
- * executable only while that attribute is cacheable.
+ * region TIKU_MPU_REGION_HSPI_NPU covers it with the same attribute, also
+ * execute-never.
  * Region TIKU_MPU_REGION_HSPI_GUARD makes the rest of the XSPI1 aperture
  * (0x92000000-0x9FFFFFFF) Device, execute-never.
  *
@@ -291,12 +291,13 @@ tiku_hspi_err_t tiku_hspi_boot_status(void);
 int tiku_hspi_tier_attached(void);
 
 /**
- * @brief Report the executable NPU slot, when the CPU can run code from it.
+ * @brief Report the NPU slot, when a model's working RAM can go in it.
  *
- * A COPY-mode Neural-ART model installs its code, data and epoch-controller
- * blobs here (TIKU_NPU_EXEC_PSRAM).  Succeeds only while the driver is ready,
- * the window is up and its cache mode is not OFF; the slot is execute-never
- * whenever its memory attribute is Device.
+ * An XIP-mode Neural-ART model keeps its data, GOT, .bss and epoch-controller
+ * blobs here (TIKU_NPU_EXEC_PSRAM); its code runs from the NOR.  The slot is
+ * execute-never.  Succeeds only while the driver is ready, the window is up
+ * and its cache mode is not OFF: on Device memory the installer's copies
+ * could make unaligned accesses, which fault.
  *
  * @param base   Receives the slot's mapped address (32-byte aligned)
  * @param bytes  Receives its size
@@ -304,8 +305,9 @@ int tiku_hspi_tier_attached(void);
  *         the driver is not ready or its window is down, the cache mode is
  *         OFF, or an argument is NULL
  * @note Do not take the window down (tiku_hspi_mmap_disable()) or set the
- *       cache mode to OFF while a model is installed in the slot: the CPU
- *       would fault fetching its code.  Mode-register commands are safe for
+ *       cache mode to OFF while a model is installed in the slot: the worker
+ *       and the NPU interrupt read the model's relocated data (epoch blocks,
+ *       GOT) there, and would fault.  Mode-register commands are safe for
  *       the CPU, since they run with interrupts masked, but they stall the
  *       NPU's reads of the slot for their duration, like any bus master.
  */

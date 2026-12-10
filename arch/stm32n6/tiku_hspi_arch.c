@@ -12,8 +12,10 @@
  * successful init makes the window write-back cacheable with MPU region
  * TIKU_MPU_REGION_HSPI (execute-never); a failed one makes it Device, so the
  * CPU never speculates into a dead aperture.  With TIKU_NPU_EXEC_PSRAM the
- * top 1 MB is its own region, TIKU_MPU_REGION_HSPI_NPU, executable while
- * cacheable: a COPY-mode Neural-ART model installs its code there.  H5:
+ * top 1 MB is its own region, TIKU_MPU_REGION_HSPI_NPU, with the same
+ * attribute and also execute-never: an XIP-mode Neural-ART model keeps its
+ * working RAM (data only) there, and the separate region only marks the
+ * slot's extent.  H5:
  * tiku_hspi_attach(), called at boot, also hands the tier region to the tier
  * allocator as TIKU_MEM_PSRAM.  H6: TIKU_HSPI_FAULT_INJECT (test builds only)
  * forces each kind of init failure, to prove the boot survives with the tier
@@ -170,11 +172,10 @@ static void hspi_irq_restore(uint32_t primask) {
 /**
  * @brief Program the window's regions with one memory attribute.
  *
- * Everything below the NPU slot is execute-never.  The slot (when there is
- * one) gets the same attribute but is executable unless that attribute is
- * Device: code fetched speculatively from a Device aperture could reach a
- * controller that is down.  Region 0 ends where region 2 begins, since PMSAv8
- * regions must not overlap.
+ * The whole window is execute-never.  The NPU slot (when there is one) is its
+ * own region with the same attribute, only so its extent is visible: it holds
+ * an XIP-mode model's data, never code.  Region 0 ends where region 2 begins,
+ * since PMSAv8 regions must not overlap.
  */
 static int hspi_region(uint8_t attr) {
     int rc = tiku_stm32n6_mpu_region_set(TIKU_MPU_REGION_HSPI,
@@ -185,7 +186,7 @@ static int hspi_region(uint8_t attr) {
                                       TIKU_HSPI_MMAP_BASE + TIKU_HSPI_NPU_ADDR,
                                       TIKU_HSPI_MMAP_BASE +
                                           TIKU_HSPI_SIZE_BYTES - 1UL,
-                                      attr, attr == TIKU_MPU_ATTR_DEVICE);
+                                      attr, 1);
 #endif
     return rc;
 }
