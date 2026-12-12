@@ -25,6 +25,8 @@
 #include <stdio.h>
 #include <string.h>   /* memcpy, memset, strcmp, strlen */
 
+#include "tiku.h"
+
 /*---------------------------------------------------------------------------*/
 /* PRIVATE STATE                                                             */
 /*---------------------------------------------------------------------------*/
@@ -181,6 +183,7 @@ const tiku_vfs_node_t *tiku_vfs_resolve(const char *path)
         }
 
         if (!found) {
+            TIKU_PRINTF("VFS resolve failed - child not found: path=%s node=%p\n", path, (void *)node);
             return NULL;
         }
     }
@@ -367,6 +370,7 @@ static int vfs_dyn_write(const char *path, const char *data, size_t len)
     const char *name = NULL;
     const tiku_vfs_node_t *par = vfs_parent_of(path, &name);
     int rc;
+    TIKU_PRINTF("VFS write dynamic: path=%s parent=%p name=%s\n", path, (void *)par, name);
     if (par == NULL || par->dyn == NULL || par->dyn->write == NULL) {
         return TIKU_VFS_ENOENT;
     }
@@ -966,14 +970,17 @@ int tiku_vfs_write(const char *path, const char *data, size_t len)
         data = "";   /* a zero-length write never hands a handler NULL */
     }
     node = tiku_vfs_resolve(path);
+    TIKU_PRINTF("VFS write resolved: path=%s node=%p\n", path, (void *)node);
     if (node == NULL) {
         /* Dynamic child (create-on-write): mutating the file store needs FS. */
         if (!vfs_cap_permitted(TIKU_VFS_CAP_FS)) {
+            TIKU_PRINTF("VFS write failed - node not found: path=%s node=%p\n", path, (void *)node);
             return TIKU_VFS_EPERM;
         }
         return vfs_dyn_write(path, data, len);
     }
     if (node->type != TIKU_VFS_FILE || node->write == NULL) {
+        TIKU_PRINTF("VFS write failed - node not writable: path=%s node=%p\n", path, (void *)node);
         return TIKU_VFS_EACCES;                  /* exists, but not writable */
     }
     if (!vfs_cap_permitted(node->req_cap)) {

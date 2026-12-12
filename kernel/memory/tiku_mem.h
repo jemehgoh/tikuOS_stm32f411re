@@ -302,10 +302,12 @@ uint32_t tiku_mem_guard_violations(void);
 /*---------------------------------------------------------------------------*/
 
 /*
- * The region registry maps the physical memory layout at boot time.
- * Subsystems query it to verify that their buffers are in the correct
- * memory type (SRAM or NVM for arenas, NVM for persistent storage). Claims
- * track which subsystem owns each region to detect overlaps early.
+ * The region registry maps the memory ranges available to generic checked
+ * callers at boot time.  A platform may omit a privately owned or reserved
+ * window.  Subsystems query it to verify that their buffers are in the
+ * correct memory type (SRAM or NVM for arenas, NVM for persistent storage).
+ * Claims track which subsystem owns each published range to detect overlaps
+ * early.
  */
 
 /** Maximum number of platform-defined memory regions */
@@ -1560,7 +1562,7 @@ tiku_mem_err_t tiku_mem_workspace_close(tiku_mem_workspace_t *workspace);
 #define TIKU_TIER_SRAM_SIZE  128
 #endif
 
-/**
+/*
  * @brief Size in bytes of MSP430's NVM tier, a lower-FRAM array.
  *
  * The array is separate from the HIFRAM tier and the pinned region backend.
@@ -1624,7 +1626,8 @@ tiku_mem_err_t tiku_tier_attach_psram(void *base, tiku_mem_arch_size_t size);
  *
  * Ordinary detach returns BUSY while any backing reservation remains,
  * including an empty arena or pool, so destroy those first.  A forced detach
- * invalidates their handles without touching the backing.
+ * invalidates their handles without touching the backing.  A detached tier
+ * stays detached across tiku_tier_reset().
  *
  * @param force  Non-zero to detach over live reservations
  * @return TIKU_MEM_OK, also when the tier is not attached, or
@@ -1638,7 +1641,8 @@ tiku_mem_err_t tiku_tier_detach_psram(int force);
  *
  * Re-wires each tier and zeroes its counters, bypassing the idempotent guard
  * in init and orphaning any sub-arena handed out; it serves teardown and test
- * isolation.  NVM backing is not zeroed.
+ * isolation.  NVM backing is not zeroed.  An attached PSRAM tier stays
+ * attached, rewound to empty; only tiku_tier_detach_psram() removes it.
  *
  * @return TIKU_MEM_OK, TIKU_MEM_ERR_BUSY while a reclaim fence, job or ticket
  *         is live, or TIKU_MEM_ERR_INVALID outside kernel context

@@ -41,6 +41,8 @@ typedef struct {
 #define TIKU_XSPI_PAGE_SIZE     256U
 #define TIKU_XSPI_SECTOR_SIZE   4096U
 #define TIKU_XSPI_MFR_MACRONIX  0xC2U
+#define TIKU_XSPI_TYPE_MX25UM   0x80U
+#define TIKU_XSPI_CAPACITY_512M 0x3AU
 
 /**
  * @brief Base of the memory-mapped read window tiku_xspi_mmap_enable() opens.
@@ -73,6 +75,16 @@ typedef struct {
 #define TIKU_XSPI_MIRROR_BYTES  (TIKU_XSPI_SECTOR_SIZE * TIKU_XSPI_MIRROR_SECTORS)
 #define TIKU_XSPI_MIRROR_ADDR   (TIKU_XSPI_SIZE_BYTES - TIKU_XSPI_MIRROR_BYTES)
 #define TIKU_XSPI_SCRATCH_ADDR  (TIKU_XSPI_MIRROR_ADDR - TIKU_XSPI_SECTOR_SIZE)
+#define TIKU_XSPI_MODEL_ADDR    (TIKU_XSPI_REGION_ADDR + TIKU_XSPI_REGION_BYTES)
+#define TIKU_XSPI_MODEL_BYTES   (TIKU_XSPI_SCRATCH_ADDR - TIKU_XSPI_MODEL_ADDR)
+#define TIKU_XSPI_MODEL_OFFSET  TIKU_XSPI_MODEL_ADDR
+
+_Static_assert((TIKU_XSPI_MODEL_ADDR % TIKU_XSPI_SECTOR_SIZE) == 0U,
+               "N6 model slot must be sector aligned");
+_Static_assert((TIKU_XSPI_MODEL_ADDR % 65536UL) == 0U,
+               "N6 model slot must be bigblob-header aligned");
+_Static_assert(TIKU_XSPI_MODEL_BYTES > 65536UL,
+               "N6 model slot must contain a payload");
 
 /**
  * @brief Bring up XSPI2, its I/O manager and the pins, then read the identity.

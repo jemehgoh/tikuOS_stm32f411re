@@ -397,6 +397,24 @@ tiku_mem_err_t tiku_tier_span_space(tiku_mem_tier_t tier, uint8_t index,
 /* PSRAM TIER (ATTACHED AT RUN TIME)                                         */
 /*---------------------------------------------------------------------------*/
 
+/* The attached PSRAM span, kept outside tier_state so a reset can re-wire it:
+ * the driver still has the memory mapped, and only a detach (power-down)
+ * takes it away. */
+static uint8_t *psram_attached_base;
+static tiku_mem_arch_size_t psram_attached_size;
+
+/** @brief Wire the PSRAM tier to a span as empty: no records, no counts. */
+static void psram_wire(uint8_t *base, tiku_mem_arch_size_t size)
+{
+    tier_state[TIKU_MEM_PSRAM].buf         = base;
+    tier_state[TIKU_MEM_PSRAM].capacity    = size;
+    tier_state[TIKU_MEM_PSRAM].used        = 0;
+    tier_state[TIKU_MEM_PSRAM].peak        = 0;
+    tier_state[TIKU_MEM_PSRAM].alloc_count = 0;
+    tier_state[TIKU_MEM_PSRAM].fail_count  = 0;
+    tier_state[TIKU_MEM_PSRAM].initialized = 1;
+}
+
 tiku_mem_err_t tiku_tier_attach_psram(void *base, tiku_mem_arch_size_t size)
 {
     unsigned tier;
@@ -421,13 +439,9 @@ tiku_mem_err_t tiku_tier_attach_psram(void *base, tiku_mem_arch_size_t size)
                  (a < b && b - a < size))) return TIKU_MEM_ERR_INVALID;
         }
     }
-    tier_state[TIKU_MEM_PSRAM].buf         = (uint8_t *)base;
-    tier_state[TIKU_MEM_PSRAM].capacity    = size;
-    tier_state[TIKU_MEM_PSRAM].used      = 0;
-    tier_state[TIKU_MEM_PSRAM].peak        = 0;
-    tier_state[TIKU_MEM_PSRAM].alloc_count = 0;
-    tier_state[TIKU_MEM_PSRAM].fail_count  = 0;
-    tier_state[TIKU_MEM_PSRAM].initialized = 1;
+    psram_wire((uint8_t *)base, size);
+    psram_attached_base = (uint8_t *)base;
+    psram_attached_size = size;
     return TIKU_MEM_OK;
 }
 
@@ -439,7 +453,9 @@ tiku_mem_err_t tiku_tier_detach_psram(int force)
     if (force) tiku_reclaim_detached(TIKU_MEM_PSRAM, 0);
 #endif
     if (!tier_state[TIKU_MEM_PSRAM].initialized) {
-        return TIKU_MEM_OK;            /* already gone: idempotent */
+        psram_attached_base = NULL;    /* already gone: idempotent */
+        psram_attached_size = 0;
+        return TIKU_MEM_OK;
     }
     if ((tier_state[TIKU_MEM_PSRAM].used != 0u) && !force) {
         return TIKU_MEM_ERR_BUSY;      /* live reservations on the span */
@@ -449,6 +465,8 @@ tiku_mem_err_t tiku_tier_detach_psram(int force)
     tier_state[TIKU_MEM_PSRAM].buf         = NULL;
     tier_state[TIKU_MEM_PSRAM].capacity    = 0;
     tier_state[TIKU_MEM_PSRAM].used      = 0;
+    psram_attached_base = NULL;
+    psram_attached_size = 0;
     return TIKU_MEM_OK;
 }
 
@@ -467,45 +485,24 @@ tiku_mem_err_t tiku_tier_detach_psram(int force)
 static void tier_wire_all(void)
 {
     records_invalidate(NULL);
-    /* PSRAM is not wired here: tiku_tier_attach_psram() attaches it later,
-     * and a reset drops any attachment. */
-    tier_state[TIKU_MEM_PSRAM].initialized = 0;
-    tier_state[TIKU_MEM_PSRAM].buf         = NULL;
-    tier_state[TIKU_MEM_PSRAM].capacity    = 0;
-    tier_state[TIKU_MEM_PSRAM].used      = 0;
+    memset(tier_state, 0, sizeof tier_state);
 
+    /* PSRAM arrives later through tiku_tier_attach_psram().  A reset keeps an
+     * attachment, rewound to empty: the driver still has the memory mapped,
+     * and only tiku_tier_detach_psram() gives it up. */
+    if (psram_attached_base != NULL) {
+        psram_wire(psram_attached_base, psram_attached_size);
+    }
     tier_state[TIKU_MEM_SRAM].buf         = TIER_SRAM_BUF;
     tier_state[TIKU_MEM_SRAM].capacity    = TIER_SRAM_CAP;
-    tier_state[TIKU_MEM_SRAM].used      = 0;
-    tier_state[TIKU_MEM_SRAM].peak        = 0;
-    tier_state[TIKU_MEM_SRAM].alloc_count = 0;
-    tier_state[TIKU_MEM_SRAM].fail_count  = 0;
     tier_state[TIKU_MEM_SRAM].initialized = 1;
+
 #if defined(TIKU_TIER_SRAM_EXTRA)
     memset(&sram_extra, 0, sizeof sram_extra);
     sram_extra.buf = TIER_SRAM_EXTRA_BUF;
     sram_extra.capacity = TIER_SRAM_EXTRA_CAP;
     sram_extra.initialized = 1;
     sram_peak = 0;
-#endif
-#if defined(TIKU_TIER_POISON)
-    /*
-     * On the parts whose tier the linker carves, the span sits outside the
-     * crt's zero loop, so its contents are whatever the last boot left.  The
-     * allocator does not promise zeroed memory: tiku_arena_alloc() has no
-     * memset and the NVM tier backing is not zeroed.  Filling with 0xA5 makes
-     * a caller that reads before it writes fail in a poisoned build.
-     */
-    {
-        size_t pi;
-        uint8_t si;
-        tier_pool_state_t *span;
-        for (si = 0; (span = tier_span(TIKU_MEM_SRAM, si)) != NULL; si++) {
-            for (pi = 0; pi < (size_t)span->capacity; pi++) {
-                span->buf[pi] = 0xA5u;
-            }
-        }
-    }
 #endif
 
 #ifdef PLATFORM_MSP430
@@ -531,29 +528,29 @@ static void tier_wire_all(void)
             tier_state[TIKU_MEM_NVM].capacity =
                 (tiku_mem_arch_size_t)ls->tier;
             tier_state[TIKU_MEM_NVM].initialized = 1;
-        } else {
-            /* No region, no tier share of it, or a held store: the tier stays
-             * uninitialised, so a create on it fails and tiku_tier_stats()
-             * reports it absent. */
-            tier_state[TIKU_MEM_NVM].buf         = NULL;
-            tier_state[TIKU_MEM_NVM].capacity    = 0u;
-            tier_state[TIKU_MEM_NVM].initialized = 0;
         }
     }
 #endif
-    tier_state[TIKU_MEM_NVM].used      = 0;
-    tier_state[TIKU_MEM_NVM].peak        = 0;
-    tier_state[TIKU_MEM_NVM].alloc_count = 0;
-    tier_state[TIKU_MEM_NVM].fail_count  = 0;
 
 #if TIKU_TIER_HIFRAM_AVAILABLE
     tier_state[TIKU_MEM_HIFRAM].buf         = tier_hifram_buf;
     tier_state[TIKU_MEM_HIFRAM].capacity    = TIKU_TIER_HIFRAM_SIZE;
-    tier_state[TIKU_MEM_HIFRAM].used      = 0;
-    tier_state[TIKU_MEM_HIFRAM].peak        = 0;
-    tier_state[TIKU_MEM_HIFRAM].alloc_count = 0;
-    tier_state[TIKU_MEM_HIFRAM].fail_count  = 0;
     tier_state[TIKU_MEM_HIFRAM].initialized = 1;
+#endif
+
+#if defined(TIKU_TIER_POISON)
+    /* Linker-carved SRAM is outside the CRT zero loop.  Poison it in test
+     * builds so reads before writes are visible to the caller. */
+    {
+        size_t pi;
+        uint8_t si;
+        tier_pool_state_t *span;
+        for (si = 0; (span = tier_span(TIKU_MEM_SRAM, si)) != NULL; si++) {
+            for (pi = 0; pi < (size_t)span->capacity; pi++) {
+                span->buf[pi] = 0xA5u;
+            }
+        }
+    }
 #endif
 }
 
@@ -1371,8 +1368,11 @@ tiku_mem_err_t tiku_tier_get(const uint8_t *ptr,
 
     addr = (uintptr_t)ptr;
 
-    /* Every span of every concrete tier (SRAM, NVM, HIFRAM, PSRAM); AUTO
-     * has no backing of its own. */
+    /* Check the tier allocator's own backing pools first.
+     * This works on both host and target — the backing pools may
+     * not be in the platform's region table on host. The loop covers
+     * every concrete tier (SRAM, NVM, HIFRAM, PSRAM and NPU) and skips AUTO, which
+     * never has its own backing pool. */
     for (i = 0; i < TIKU_MEM_TIER_COUNT; i++) {
         uint8_t si;
         tier_pool_state_t *ts;
@@ -1447,8 +1447,8 @@ tiku_mem_err_t tiku_tier_stats(tiku_mem_tier_t tier,
 
     ts = &tier_state[tier];
     if (!ts->initialized) {
-        /* HIFRAM on a build without it, PSRAM while detached, or a tier that
-         * is not initialised: each returns TIKU_MEM_ERR_INVALID. */
+        /* HIFRAM on a build without it, PSRAM while detached, or a tier
+         * that is not initialised: each returns TIKU_MEM_ERR_INVALID. */
         return TIKU_MEM_ERR_INVALID;
     }
 
@@ -1502,8 +1502,9 @@ tiku_mem_err_t tiku_tier_span_stats(tiku_mem_tier_t tier, uint8_t index,
  * FRAM array takes a store.  Opens and closes the NVM window itself.
  *
  * @return TIKU_MEM_OK; TIKU_MEM_ERR_INVALID on a NULL or out-of-range write,
- *         or from a worker thread or exception context; TIKU_MEM_ERR_IO when
- *         the backend write or the relock flush fails
+ *         or from a worker thread or exception context; TIKU_MEM_ERR_BUSY
+ *         when the backend is busy for now and wrote nothing (retry later);
+ *         TIKU_MEM_ERR_IO when the backend write or the relock flush fails
  */
 tiku_mem_err_t tiku_tier_nvm_write(void *dst, const void *src,
                                    tiku_mem_arch_size_t len)
@@ -1527,7 +1528,8 @@ tiku_mem_err_t tiku_tier_nvm_write(void *dst, const void *src,
                 if (rc != 0) {
                     /* Restore protection without another program attempt. */
                     tiku_mpu_arch_lock_nvm(mpu);
-                    return TIKU_MEM_ERR_IO;
+                    return rc == TIKU_NVM_WRITE_BUSY ? TIKU_MEM_ERR_BUSY
+                                                     : TIKU_MEM_ERR_IO;
                 }
                 return tiku_mpu_lock_nvm_status(mpu);
             }

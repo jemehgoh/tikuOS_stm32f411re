@@ -35,16 +35,14 @@ static volatile unsigned long long htimer_target;
 /** @brief Whether an alarm is outstanding. */
 static volatile uint8_t htimer_armed;
 
-/** @brief Counts since boot, spanning the per-tick counter reload. */
+/**
+ * @brief Counts since boot, spanning the per-tick counter reload.
+ *
+ * Also right when the reload is pending, as in the compare callback, which
+ * the LPTIM1 interrupt runs before it counts the tick.
+ */
 static unsigned long long htimer_counts_now(void) {
-    unsigned long ticks;
-    uint32_t cnt;
-    /* Re-read when the tick advanced between the two reads. */
-    do {
-        ticks = tiku_clock_arch_time();
-        cnt   = tiku_clock_arch_fine();
-    } while (ticks != tiku_clock_arch_time());
-    return ((unsigned long long)ticks * TIKU_CLOCK_ARCH_INTERVAL) + cnt;
+    return tiku_stm32n6_lptim1_counts();
 }
 
 void tiku_htimer_arch_init(void) {

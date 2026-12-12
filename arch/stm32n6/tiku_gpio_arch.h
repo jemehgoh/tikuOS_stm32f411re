@@ -46,6 +46,18 @@ void tiku_stm32n6_gpio_init_output(uint8_t port, uint8_t pin);
 void tiku_stm32n6_gpio_init_alt(uint8_t port, uint8_t pin, uint8_t af);
 
 /**
+ * @brief Set a pin's output speed (OSPEEDR), leaving its mode alone.
+ *
+ * tiku_stm32n6_gpio_init_alt() leaves pins at 2 (high).  A fast external bus
+ * (the PSRAM at 200 MHz) asks for 3 (very high), as ST's BSP does.
+ *
+ * @param port   Port index, A=0 .. Q=16
+ * @param pin    Pin number within the port, 0..15
+ * @param speed  0 low, 1 medium, 2 high, 3 very high
+ */
+void tiku_stm32n6_gpio_set_speed(uint8_t port, uint8_t pin, uint8_t speed);
+
+/**
  * @brief Set or clear an output pin through BSRR.
  *
  * @param port   Port index, A=0 .. Q=16

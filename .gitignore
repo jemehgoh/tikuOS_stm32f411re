@@ -90,7 +90,13 @@ tikuConsole/
 # cloned in place, not a submodule -- so it must stay out of this index.  Left
 # untracked instead, `git add -A` records it as a bare gitlink with no
 # .gitmodules entry, and it clones as an empty directory for everyone else.
-applications/
+# apps/ is the tikuos/apps repo, cloned in place and versioned separately.
+apps/
+# tests/ is the tikutests repo, cloned in place and versioned separately.
+tests/
+# host/ is the host-side serial harness repo (tikuharness), versioned separately.
+host/
+applications/tracker/
 
 # Python bytecode cache
 __pycache__/
@@ -111,3 +117,5 @@ experiments/
 # OS, so a clone of TikuOS carries no opinion about how to write a commit.
 hygiene/
 .main-elf-mcu
+arch/stm32n6/tiku_n6_model_manifest.h
+data/npu/network_rel.bin.manifest.json

@@ -128,7 +128,7 @@ DEFAULT_BOARD_esp32c61      := esp32c61_devkitc
 KNOWN_BOARDS := fr2433_launchpad fr5969_launchpad fr5994_launchpad \
                 fr6989_launchpad pico2 pico2w apollo4l_evb apollo4p_evb \
                 apollo510_evb apollo510b_evb nrf54l15_dk nrf54lm20_dk \
-                nucleo_n657x0q ek_ra8p1 esp32c61_devkitc tiku_bare
+                nucleo_n657x0q stm32n6570_dk ek_ra8p1 esp32c61_devkitc tiku_bare
 
 BOARD_DEFINE_fr2433_launchpad  := TIKU_BOARD_FR2433_LAUNCHPAD
 BOARD_DEFINE_fr5969_launchpad  := TIKU_BOARD_FR5969_LAUNCHPAD
@@ -146,6 +146,7 @@ BOARD_DEFINE_tiku_bare         := TIKU_BOARD_TIKU_BARE
 BOARD_DEFINE_nrf54l15_dk       := TIKU_BOARD_NRF54L15_DK
 BOARD_DEFINE_nrf54lm20_dk      := TIKU_BOARD_NRF54LM20_DK
 BOARD_DEFINE_nucleo_n657x0q    := TIKU_BOARD_NUCLEO_N657X0Q
+BOARD_DEFINE_stm32n6570_dk     := TIKU_BOARD_STM32N6570_DK
 BOARD_DEFINE_ek_ra8p1          := TIKU_BOARD_EK_RA8P1
 BOARD_DEFINE_esp32c61_devkitc  := TIKU_BOARD_ESP32C61_DEVKITC
 
@@ -163,6 +164,7 @@ BOARD_PLATFORM_tiku_bare         := ambiq
 BOARD_PLATFORM_nrf54l15_dk       := nordic
 BOARD_PLATFORM_nrf54lm20_dk      := nordic
 BOARD_PLATFORM_nucleo_n657x0q    := stm32n6
+BOARD_PLATFORM_stm32n6570_dk     := stm32n6
 BOARD_PLATFORM_ek_ra8p1          := ra8p1
 BOARD_PLATFORM_esp32c61_devkitc  := esp32c61
 
@@ -201,6 +203,9 @@ BOARD_CAPS_fr6989_launchpad    := LCD
 BOARD_CAPS_nrf54l15_dk         :=
 BOARD_CAPS_nrf54lm20_dk        :=
 BOARD_CAPS_nucleo_n657x0q      :=
+# STM32N6570-DK: HSPI is the APS256XX hex-SPI PSRAM (32 MB) on XSPI1, XSPIM
+# port 1, which TIKU_DRV_HSPI_ENABLE requires.  The Nucleo has no such part.
+BOARD_CAPS_stm32n6570_dk       := HSPI
 # EK-RA8P1: USBHS is the USB high-speed connector (J7), which
 # TIKU_DRV_USBHS_ENABLE requires.  The board's other parts (Ethernet PHY, OSPI
 # NOR, microSD slot, camera and display connectors) are not declared as caps,
@@ -258,6 +263,77 @@ $(error BOARD=$(BOARD) is a $(BOARD_PLATFORM_$(BOARD)) board, but MCU=$(MCU) \
 is $(TIKU_PLATFORM). Pick a $(TIKU_PLATFORM) board, or change MCU.)
 endif
 
+# Firmware tests.  They live in the separate tikutests repo, cloned into
+# tests/ (gitignored).  TIKU_TESTS_ENABLE=1 turns them on; tests/tests.config
+# (copied from tests/tests.config.example), TIKU_TESTS="name ..." or
+# TEST_<name>=1 on the command line says which.  tests/tests.mk validates the
+# selection (board, one test per image) and sets TEST_SRCS and TEST_CFLAGS,
+# which are appended below once every platform block has run.
+# `make test-list` shows the tests; `make test-config` the resolved selection.
+# Tests and apps never share an image: with TIKU_TESTS_ENABLE=1 apps/apps.mk
+# is not included, and tests/tests.mk refuses APP=, DEMO=, HAS_TESTS=1 and the
+# edge detection app, since each owns the image's autostart table.
+TIKU_TESTS_ENABLE ?= 0
+
+# The per-test TIKU_*_TEST_ENABLE flags selected tests before tests/tests.mk.
+# Setting one now would build without the test, so refuse it.
+TIKU_LEGACY_TEST_FLAGS := \
+    TIKU_STM32N6_REGION_TEST_ENABLE \
+    TIKU_STM32N6_DK_TFT_TEST_ENABLE \
+    TIKU_STM32N6_DK_TFT_COLORCYCLE_TEST_ENABLE \
+    TIKU_STM32N6_DK_DCMIPP_CSI192_TEST_ENABLE \
+    TIKU_STM32N6_DK_IMX335_TEST_ENABLE \
+    TIKU_STM32N6_DK_DCMIPP_CAPTURE_TEST_ENABLE \
+    TIKU_STM32N6_DK_DCMIPP_PIPE2_640_TEST_ENABLE \
+    TIKU_STM32N6_DK_DCMIPP_DUAL_TEST_ENABLE \
+    TIKU_NPU_MEM_TEST_ENABLE \
+    TIKU_NPU_MEM_NEGATIVE_TEST_ENABLE \
+    TIKU_NPU_EMBEDDED_TEST_ENABLE \
+    TIKU_NPU_RUN_TEST_ENABLE \
+    TIKU_NPU_VFS_TEST_ENABLE \
+    TIKU_NPU_PREFLIGHT_TEST_ENABLE \
+    TIKU_NPU_POOL_TEST_ENABLE \
+    TIKU_NPU_RESOURCE_TEST_ENABLE \
+    TIKU_NPU_LIFECYCLE_TEST_ENABLE
+$(foreach f,$(TIKU_LEGACY_TEST_FLAGS),$(if $(filter 1,$($(f))),\
+    $(error $(f)=1 no longer selects a test. Use TIKU_TESTS_ENABLE=1 with \
+TEST_<name>=1 or tests/tests.config; run `make test-list`)))
+
+ifneq ($(or $(filter 1,$(TIKU_TESTS_ENABLE)),$(filter test-list test-config,$(MAKECMDGOALS))),)
+ifeq ($(wildcard tests/tests.mk),)
+$(error TIKU_TESTS_ENABLE=1 needs the tikutests repo in tests/. Clone it there, \
+or build without tests)
+endif
+include tests/tests.mk
+endif
+
+# The edge detection app is not a test.  It cannot be combined with one; that
+# is checked in tests/tests.mk.
+ifeq ($(TIKU_STM32N6_DK_EDGE_DETECT_ENABLE),1)
+ifneq ($(BOARD),stm32n6570_dk)
+$(error TIKU_STM32N6_DK_EDGE_DETECT_ENABLE=1 requires BOARD=stm32n6570_dk)
+endif
+# The edge detection app runs a Neural-ART model.
+TIKU_NPU_ENABLE := 1
+endif
+
+# The serial harness runs the same model, and owns USART1 (the console):
+# nothing else may read it, so the shell must be off.
+ifeq ($(TIKU_STM32N6_DK_HARNESS_ENABLE),1)
+ifneq ($(BOARD),stm32n6570_dk)
+$(error TIKU_STM32N6_DK_HARNESS_ENABLE=1 requires BOARD=stm32n6570_dk)
+endif
+ifeq ($(TIKU_STM32N6_DK_EDGE_DETECT_ENABLE),1)
+$(error TIKU_STM32N6_DK_HARNESS_ENABLE=1 and TIKU_STM32N6_DK_EDGE_DETECT_ENABLE=1 each own the image's autostart processes; pick one)
+endif
+ifeq ($(TIKU_SHELL_ENABLE),1)
+$(error TIKU_STM32N6_DK_HARNESS_ENABLE=1 needs TIKU_SHELL_ENABLE=0: the harness owns USART1)
+endif
+TIKU_NPU_ENABLE := 1
+# Its RESULT carries the profiler's timings (harness_protocol.md section 8).
+TIKU_PROF_ENABLE ?= 1
+endif
+
 # An immediate (:=) assignment, so it must stay below the lines that resolve
 # BOARD.  Above them, $(BOARD_CAPS_$(BOARD)) expands to nothing: no
 # -DTIKU_BOARD_HAS_* reaches the compiler, while the board_has gates, which
@@ -276,6 +352,9 @@ TIKU_DRV_PSRAM_ENABLE ?= 1
 endif
 ifneq ($(call board_has,NOR),)
 TIKU_DRV_NOR_ENABLE ?= 1
+endif
+ifneq ($(call board_has,HSPI),)
+TIKU_DRV_HSPI_ENABLE ?= 1
 endif
 endif
 
@@ -300,7 +379,11 @@ endif
 # Applications overlay: the same arrangement for programs that run on TikuOS,
 # each a process and a VFS client.  It exports APPL_SRCS and APPL_CFLAGS,
 # which are appended once every platform block has run, on every platform.
--include applications/applications.mk
+# Not included in a test build (TIKU_TESTS_ENABLE=1): apps and tests each
+# register autostart processes, and an image holds one set.
+ifneq ($(TIKU_TESTS_ENABLE),1)
+-include apps/apps.mk
+endif
 
 # ---------------------------------------------------------------------------
 # Capability refusals
@@ -344,10 +427,9 @@ endif
 # The Ethos-U55 NPU, the 2D drawing engine and the GLCDC are on-chip
 # peripherals of the RA8P1 only.
 ifeq ($(TIKU_NPU_ENABLE),1)
-ifneq ($(TIKU_PLATFORM),ra8p1)
-$(error TIKU_NPU_ENABLE=1 requires a part with the Ethos-U55 (currently \
-MCU=$(MCU)). RA8P1 is the only one in this tree; elsewhere the flag would be \
-silently ignored and the build would claim an accelerator it has not got.)
+ifneq ($(filter ra8p1 stm32n6,$(TIKU_PLATFORM)),$(TIKU_PLATFORM))
+$(error TIKU_NPU_ENABLE=1 requires a supported NPU part (currently \
+MCU=$(MCU)). Supported platforms are RA8P1 Ethos-U55 and STM32N6 Neural-ART.)
 endif
 endif
 
@@ -394,6 +476,17 @@ $(error TIKU_DRV_PSRAM_ENABLE=1 requires a board with PSRAM fitted \
 Apollo510 EVBs, reached over MSPI0; without it the tier has no backing store. \
 Build with BOARD=apollo510_evb or BOARD=apollo510b_evb, or drop \
 TIKU_DRV_PSRAM_ENABLE.)
+endif
+endif
+
+# The STM32N6 hex-SPI PSRAM has its own flag: TIKU_DRV_PSRAM_ENABLE selects the
+# Apollo510 driver and the shell code written against it.
+ifeq ($(TIKU_DRV_HSPI_ENABLE),1)
+ifeq ($(call board_has,HSPI),)
+$(error TIKU_DRV_HSPI_ENABLE=1 requires a board with the XSPI1 hex-SPI PSRAM \
+(currently BOARD=$(BOARD), MCU=$(MCU)). Only the STM32N6570-DK carries it \
+(APS256XX, 32 MB, XSPIM port 1); the NUCLEO-N657X0-Q does not. Build with \
+BOARD=stm32n6570_dk, or drop TIKU_DRV_HSPI_ENABLE.)
 endif
 endif
 
@@ -1169,13 +1262,83 @@ CFLAGS += -I$(PROJ_DIR)
 CFLAGS += -ffunction-sections -fdata-sections
 # The AXI SRAM above the ROM's image window (0x341C0000 to 0x343C0000,
 # 2 MB) holds the .axisram statics, which tiku_crt_early.c zeroes after the
-# banks are powered, and above them the SRAM tier: the rest of the bank less
-# a 32 KB reserve (stm32n657.ld).  An access above 0x343C0000 hangs the bus.
-# The tier is linker-derived, so TIKU_TIER_SRAM_MIN is its guaranteed
-# minimum, not its size.
+# banks are powered, and above them the complete SRAM tier.  An access above
+# 0x343C0000 hangs the bus.  The tier is linker-derived, so
+# TIKU_TIER_SRAM_MIN is its guaranteed minimum, not its size.
 TIKU_TIER_SRAM_MIN ?= 262144
 CFLAGS += -DTIKU_TIER_SRAM_MIN=$(TIKU_TIER_SRAM_MIN)
 CFLAGS += -DTIKU_TIER_SRAM_DERIVED=1
+# TIKU_NPU_EXEC_PSRAM=1 puts an XIP-mode model's working RAM (its data, GOT,
+# .bss and epoch-controller blob buffer, about 309 KB for the COCO model) in
+# a 1 MB slot at the top of the PSRAM instead of the NPU's SRAM reservation,
+# falling back to SRAM when the PSRAM is not up.  It takes 1 MB from the
+# PSRAM tier and makes that slot its own MPU region, data only and
+# execute-never (see tiku_hspi_arch.h).  It needs both the NPU and the PSRAM
+# driver; 0 leaves the PSRAM layout and the load path as before.
+TIKU_NPU_EXEC_PSRAM ?= 1
+# Reserved Neural-ART workspace.  The reservation is an STM32N6 NPU build
+# property, not a generic memory-tier setting.  The linker still consumes the
+# reservation symbol only for NPU-enabled builds.
+#
+# Its default follows where a model's working RAM goes.  With the PSRAM slot
+# the reservation holds only the activation pools (npuRAM4-6, 0x34270000 to
+# 0x343C0000, 0x150000 bytes), and the 448 KB below it stays in the general
+# SRAM tier.  Without it the reservation also holds the working RAM at its
+# base (0x34200000, 0x1c0000 bytes).  Either value can be overridden.
+ifeq ($(TIKU_NPU_ENABLE)$(TIKU_DRV_HSPI_ENABLE)$(TIKU_NPU_EXEC_PSRAM),111)
+TIKU_NPU_SRAM_RESERVE_SIZE ?= 1376256  # 0x150000 bytes
+else
+TIKU_NPU_SRAM_RESERVE_SIZE ?= 1835008  # 0x1c0000 bytes
+endif
+ifeq ($(TIKU_NPU_ENABLE),1)
+CFLAGS += -DTIKU_NPU_SRAM_RESERVE_SIZE=$(TIKU_NPU_SRAM_RESERVE_SIZE)
+endif
+ifeq ($(TIKU_NPU_ENABLE)$(TIKU_DRV_HSPI_ENABLE),11)
+CFLAGS += -DTIKU_NPU_EXEC_PSRAM=$(TIKU_NPU_EXEC_PSRAM)
+endif
+# TIKU_NPU_LOAD_XIP=1 installs relocatable models in XIP mode: the CPU runs a
+# model's code in place from the NOR window, and only its data, GOT and .bss
+# (with the epoch-controller blob buffer) go in the working RAM, which then
+# needs no execute permission.  The NOR window must stay mapped while a model
+# is installed.  0 keeps the older COPY mode (code copied into the working
+# RAM), which needs executable working RAM: only with TIKU_NPU_EXEC_PSRAM=0,
+# since the PSRAM NPU slot is execute-never.
+TIKU_NPU_LOAD_XIP ?= 1
+ifeq ($(TIKU_NPU_ENABLE),1)
+CFLAGS += -DTIKU_NPU_LOAD_XIP=$(TIKU_NPU_LOAD_XIP)
+endif
+ifeq ($(TIKU_NPU_ENABLE)$(TIKU_DRV_HSPI_ENABLE)$(TIKU_NPU_EXEC_PSRAM)$(TIKU_NPU_LOAD_XIP),1110)
+$(error TIKU_NPU_LOAD_XIP=0 (COPY mode) needs executable working RAM, but the PSRAM NPU slot is execute-never; build with TIKU_NPU_EXEC_PSRAM=0 for COPY in SRAM)
+endif
+# TIKU_STM32N6_NPU_CLK_800=1 runs the NPU (IC6) and the NPU RAMs (IC11) at
+# ST's nominal-voltage 800 MHz from PLL2, which is HSI / 2 x 25 and independent
+# of PLL1, so the core and XSPI rates are unchanged.  0 divides both from PLL1
+# as before (300 and 400 MHz).  If PLL2 does not lock the build falls back to
+# the PLL1 dividers.  Default: on with the NPU, off without it (then AXISRAM3-6
+# is general SRAM and its clock stays as it was).  See npu_clock_plan.md.
+ifeq ($(TIKU_NPU_ENABLE),1)
+TIKU_STM32N6_NPU_CLK_800 ?= 1
+else
+TIKU_STM32N6_NPU_CLK_800 ?= 0
+endif
+CFLAGS += -DTIKU_STM32N6_NPU_CLK_800=$(TIKU_STM32N6_NPU_CLK_800)
+# TIKU_STM32N6_CPU_MHZ is the core rate boot sets (IC1 = PLL1 1200 MHz / n), and
+# the rate the pre-measurement delay loops assume.  Only IC1 moves: the system
+# bus, NPU, NPU RAMs, PSRAM and NOR keep their clocks.  600 is ST's nominal
+# voltage rate and needs no rail change; 800 needs the overdrive rail and is not
+# offered here.  Default 150 until the 600 MHz test matrix passes (see
+# cpu_clock_plan.md).  A rate saved by the shell's freq command overrides it.
+TIKU_STM32N6_CPU_MHZ ?= 150
+ifeq ($(filter 100 120 150 200 240 300 400 600,$(TIKU_STM32N6_CPU_MHZ)),)
+$(error TIKU_STM32N6_CPU_MHZ=$(TIKU_STM32N6_CPU_MHZ) is not one of 100 120 150 200 240 300 400 600 (divisors of PLL1's 1200 MHz, at most 600))
+endif
+CFLAGS += -DMAIN_CPU_FREQ=$(TIKU_STM32N6_CPU_MHZ)
+CFLAGS += -DTIKU_STM32N6_CPU_HZ=$(TIKU_STM32N6_CPU_MHZ)000000UL
+# TIKU_HSPI_CLOCK_MHZ is the PSRAM (XSPI1) interface clock: 200 from its own
+# divider IC4, ST's rate for the part, or 50 for the old bus rate.  The NOR on
+# XSPI2 stays at 50 MHz on IC3 either way.  Only the PSRAM driver reads it.
+TIKU_HSPI_CLOCK_MHZ ?= 200
+CFLAGS += -DTIKU_HSPI_CLOCK_MHZ=$(TIKU_HSPI_CLOCK_MHZ)
 
 else ifeq ($(TIKU_PLATFORM),ra8p1)
 
@@ -1400,6 +1563,11 @@ else ifeq ($(TIKU_PLATFORM),stm32n6)
 
 LDFLAGS  = -mcpu=cortex-m55 -mthumb -mfpu=auto -mfloat-abi=hard
 LDFLAGS += --specs=nano.specs --specs=nosys.specs -nostartfiles
+ifeq ($(TIKU_NPU_ENABLE),1)
+# The linker script uses DEFINED(__npu_reserve_size) while it is parsed, so
+# this symbol must reach ld before -T introduces the script.
+LDFLAGS += -Wl,--defsym=__npu_reserve_size=$(TIKU_NPU_SRAM_RESERVE_SIZE)
+endif
 LDFLAGS += -Tarch/stm32n6/devices/stm32n657.ld
 LDFLAGS += -Wl,--gc-sections
 LDFLAGS += -Wl,-u,tiku_autostart_processes
@@ -1569,6 +1737,7 @@ SRCS += arch/stm32n6/tiku_cpu_freq_boot_arch.c
 SRCS += arch/stm32n6/tiku_cpu_common.c
 SRCS += arch/stm32n6/tiku_uart_arch.c
 SRCS += arch/stm32n6/tiku_gpio_arch.c
+SRCS += arch/stm32n6/tiku_dcmipp_arch.c
 else ifeq ($(TIKU_PLATFORM),ra8p1)
 SRCS += arch/ra8p1/tiku_crt_early.c
 SRCS += arch/ra8p1/tiku_cpu_freq_boot_arch.c
@@ -1947,6 +2116,7 @@ SRCS += arch/stm32n6/tiku_crt_early.c
 SRCS += arch/stm32n6/tiku_cpu_common.c
 SRCS += arch/stm32n6/tiku_cpu_freq_boot_arch.c
 SRCS += arch/stm32n6/tiku_uart_arch.c
+SRCS += arch/stm32n6/tiku_syscalls.c
 SRCS += arch/stm32n6/tiku_gpio_arch.c
 SRCS += arch/stm32n6/tiku_crit_arch.c
 SRCS += arch/stm32n6/tiku_timer_arch.c
@@ -1956,13 +2126,86 @@ SRCS += arch/stm32n6/tiku_cpu_watchdog_arch.c
 SRCS += arch/stm32n6/tiku_region_arch.c
 SRCS += arch/stm32n6/tiku_wake_arch.c
 SRCS += arch/stm32n6/tiku_htimer_arch.c
+SRCS += arch/stm32n6/tiku_cycles_arch.c
+SRCS += arch/stm32n6/tiku_debug_arch.c
 SRCS += arch/stm32n6/tiku_gpio_irq_arch.c
 SRCS += arch/stm32n6/tiku_trng_arch.c
 SRCS += arch/stm32n6/tiku_lcd_arch.c
 SRCS += arch/stm32n6/tiku_dma_arch.c
+SRCS += arch/stm32n6/tiku_dcmipp_arch.c
+SRCS += arch/stm32n6/tiku_ltdc_arch.c
 SRCS += arch/stm32n6/tiku_pwm_arch.c
 SRCS += arch/stm32n6/tiku_xspi_arch.c
+SRCS += arch/stm32n6/tiku_ospi_arch.c
+# XSPI1 hex-SPI PSRAM, STM32N6570-DK only (the HSPI cap gate above).
+ifeq ($(TIKU_DRV_HSPI_ENABLE),1)
+SRCS   += arch/stm32n6/tiku_hspi_arch.c
+CFLAGS += -DTIKU_DRV_HSPI_ENABLE=1
+endif
 SRCS += arch/stm32n6/tiku_sram_arch.c
+ifeq ($(TIKU_NPU_ENABLE),1)
+SRCS += arch/stm32n6/tiku_npu_mem.c
+SRCS += arch/stm32n6/tiku_npu_arch.c
+SRCS += arch/stm32n6/tiku_npu_llaton.c
+SRCS += arch/stm32n6/tiku_n6_model_store.c
+# Pinned ST EdgeAI 4.0 relocatable runtime. These files are compiled only
+# when the STM32N6 NPU is explicitly enabled; NPU=0 has no runtime objects or
+# model fixture inputs in the link.
+LL_ATON_ROOT := $(PROJ_DIR)/third_party/st/edgeai/4.0.0/Middlewares/ST/AI/Npu/ll_aton
+LL_ATON_ROOT_REL := third_party/st/edgeai/4.0.0/Middlewares/ST/AI/Npu/ll_aton
+LL_ATON_INC  := $(PROJ_DIR)/third_party/st/edgeai/4.0.0/Middlewares/ST/AI/Inc
+LL_ATON_PLAT := $(PROJ_DIR)/third_party/st/edgeai/4.0.0/platform/STM32N6xx
+SRCS += $(LL_ATON_ROOT_REL)/ll_aton.c
+SRCS += $(LL_ATON_ROOT_REL)/ll_aton_cipher.c
+SRCS += $(LL_ATON_ROOT_REL)/ll_aton_lib.c
+SRCS += $(LL_ATON_ROOT_REL)/ll_aton_lib_sw_operators.c
+SRCS += $(LL_ATON_ROOT_REL)/ll_aton_reloc_network.c
+SRCS += $(LL_ATON_ROOT_REL)/ll_aton_runtime.c
+SRCS += $(LL_ATON_ROOT_REL)/ll_aton_util.c
+CFLAGS += -DLL_ATON_RT_RELOC=1
+CFLAGS += -DLL_ATON_PLATFORM=LL_ATON_PLAT_STM32N6
+CFLAGS += -DLL_ATON_OSAL=LL_ATON_OSAL_USER_IMPL
+CFLAGS += -DLL_ATON_RT_MODE=LL_ATON_RT_ASYNC
+CFLAGS += -DLL_ATON_EB_DBG_INFO=1
+# The relocatable model is PIC code with r9 as its GOT base; r9 holds the
+# model's base while its code runs, and stays reserved in the OS.
+#
+# The host-side runtime is ordinary (absolute) code by default.  The model
+# calls back into it (LL_ATON_LIB_* operators, asserts, cache operations)
+# through wrappers that save and restore r9 but never load the host's base, so
+# a PIC host runtime reads every global through the model's GOT during those
+# callbacks.  ST's own model build links the PIC library; host firmware links
+# the plain one.  TIKU_NPU_HOST_PIC=1 restores the old PIC host build, whose
+# r9 base tiku_crt_early.c still initialises.
+CFLAGS += -ffixed-r9
+TIKU_NPU_HOST_PIC ?= 0
+ifeq ($(TIKU_NPU_HOST_PIC),1)
+TIKU_NPU_PIC_CFLAGS := -fpic -msingle-pic-base -mno-pic-data-is-text-relative
+TIKU_NPU_RUNTIME_LIB := NetworkRuntime1201_CM55_GCC_PIC.a
+else
+TIKU_NPU_PIC_CFLAGS :=
+TIKU_NPU_RUNTIME_LIB := NetworkRuntime1201_CM55_GCC.a
+endif
+TIKU_NPU_PIC_SRCS := \
+    $(LL_ATON_ROOT_REL)/ll_aton.c \
+    $(LL_ATON_ROOT_REL)/ll_aton_cipher.c \
+    $(LL_ATON_ROOT_REL)/ll_aton_lib.c \
+    $(LL_ATON_ROOT_REL)/ll_aton_lib_sw_operators.c \
+    $(LL_ATON_ROOT_REL)/ll_aton_reloc_network.c \
+    $(LL_ATON_ROOT_REL)/ll_aton_runtime.c \
+    $(LL_ATON_ROOT_REL)/ll_aton_util.c
+CFLAGS += -DSTM32N6=1
+CFLAGS += -I$(LL_ATON_ROOT) -I$(LL_ATON_INC) -I$(LL_ATON_PLAT)
+CFLAGS += -I$(PROJ_DIR)/arch/stm32n6
+# Debian's ARM newlib provides int64_t but omits the internal marker that
+# enables the C99 PRI*64 format macros used by LL-ATON.
+CFLAGS += -D__int64_t_defined=1
+LDLIBS += $(PROJ_DIR)/third_party/st/edgeai/4.0.0/Middlewares/ST/AI/Lib/GCC/ARMCortexM55/$(TIKU_NPU_RUNTIME_LIB)
+CFLAGS += -DTIKU_HAS_NPU=1
+# The current YOLO network_rel.bin is a 3.2 MiB combined image. It is deployed
+# to the reserved external-NOR raw model slot before the acceptance tests run; it is
+# intentionally not linked into the 255 KiB STM32N6 boot image.
+endif
 SRCS += arch/stm32n6/tiku_cache_arch.c
 SRCS += arch/stm32n6/tiku_fault_arch.c
 SRCS += arch/stm32n6/tiku_nvm_region_stm32n6.c
@@ -1986,12 +2229,11 @@ endif
 SRCS += kernel/shell/commands/tiku_shell_cmd_xflash.c
 SRCS += kernel/shell/commands/tiku_shell_cmd_cache.c
 SRCS += kernel/shell/commands/tiku_shell_cmd_diag.c
-# Stubs: this port has no ADC, I2C, SPI or 1-Wire driver.  What each
+# Stubs: this port has no ADC, SPI or 1-Wire driver. What each
 # tiku_<bus>_arch_* call does:
 #   adc      init, channel_init and read return TIKU_ADC_ERR_PARAM; read
 #            also stores 0 in *value
-#   i2c      init, read, write, write_read and probe return
-#            TIKU_I2C_ERR_PARAM
+#   i2c      implemented below as a polled I2C1/I2C2 master, selected by board
 #   spi      init, read, write and write_read return TIKU_SPI_ERR_PARAM;
 #            transfer returns 0xFF
 #   onewire  init returns TIKU_OW_ERR_PARAM, reset TIKU_OW_ERR_NO_DEVICE,
@@ -2001,6 +2243,10 @@ SRCS += arch/stm32n6/tiku_adc_arch.c
 SRCS += arch/stm32n6/tiku_i2c_arch.c
 SRCS += arch/stm32n6/tiku_spi_arch.c
 SRCS += arch/stm32n6/tiku_onewire_arch.c
+ifeq ($(TIKU_BOARD_DEFINE),$(BOARD_DEFINE_stm32n6570_dk))
+# Compiler flag to handle different flash configuration for N6570-DK in xflash
+CFLAGS += -DTIKU_HAS_MX66
+endif
 
 else ifeq ($(TIKU_PLATFORM),ra8p1)
 
@@ -2255,7 +2501,17 @@ else
 SRCS    += kernel/drivers/tiku_drv_empty_table.c
 endif
 SRCS += kernel/timers/tiku_clock.c
+SRCS += kernel/timers/tiku_cycles.c
 SRCS += kernel/timers/tiku_htimer.c
+
+# TIKU_PROF_ENABLE=1 builds the region profiler (kernel/timers/tiku_prof.h).
+# Off, every profiler call compiles to nothing.  The serial harness turns it
+# on; the prof acceptance test needs it on the make line.
+TIKU_PROF_ENABLE ?= 0
+ifeq ($(TIKU_PROF_ENABLE),1)
+CFLAGS += -DTIKU_PROF_ENABLE=1
+SRCS += kernel/timers/tiku_prof.c
+endif
 SRCS += kernel/timers/tiku_timer.c
 SRCS += kernel/timers/tiku_crit.c
 
@@ -3403,10 +3659,17 @@ endif # MINIMAL=1 / else
 # they compile with CFLAGS, since .S is preprocessed and then assembled and
 # needs only the include paths and -D macros.
 # Apps overlay sources (APPL_SRCS and APPL_CFLAGS from
-# applications/applications.mk), appended after every platform block, so
+# apps/apps.mk), appended after every platform block, so
 # they build on every platform.
 SRCS   += $(APPL_SRCS)
 CFLAGS += $(APPL_CFLAGS)
+# Firmware tests from tests/tests.mk.  Appended here, after the platform
+# blocks, which assign SRCS and CFLAGS with `=` and would drop anything added
+# earlier.  The $(sort) below also removes the sources two tests share.
+ifeq ($(TIKU_TESTS_ENABLE),1)
+SRCS   += $(TEST_SRCS)
+CFLAGS += $(TEST_CFLAGS)
+endif
 # $(sort) also removes duplicates.  Some files are added by two blocks
 # (tikukits/crypto/p256 by the Nordic BLE-SMP block for LE Secure
 # Connections and by the crypto kit; tiku_i2c_arch.c twice on RA8P1), and an
@@ -3467,7 +3730,8 @@ TARGET = main.elf
 # Targets
 # ---------------------------------------------------------------------------
 .SUFFIXES:
-.PHONY: all clean flash run debug erase size monitor deploy docs docs-clean uf2 lint
+.PHONY: all clean flash run debug erase size monitor deploy docs docs-clean uf2 lint \
+        stm32n6-model-flash
 
 # make lint runs tools/check_durable_placement.sh (no raw .persistent or
 # .uninit section attribute outside the placement macros of
@@ -3489,6 +3753,36 @@ lint:
 	       || { echo "$${t} host test: FAILED -- tools/$${t}_test.c"; rc=1; }; \
 	     rm -f /tmp/tiku_$${t}_test; \
 	   done; \
+	   if [ -d tests ]; then \
+	   cc -Wall -Wextra -I. -o /tmp/tiku_ltdc_host_test tests/tiku_ltdc_host_test.c \
+	     >/dev/null 2>&1 && /tmp/tiku_ltdc_host_test >/dev/null 2>&1 \
+	     && echo "ltdc host test: OK" \
+	     || { echo "ltdc host test: FAILED -- tests/tiku_ltdc_host_test.c"; rc=1; }; \
+	   rm -f /tmp/tiku_ltdc_host_test; \
+	   cc -Wall -Wextra -I. -o /tmp/tiku_dcmipp_axi_host_test tests/tiku_dcmipp_axi_host_test.c \
+	     >/dev/null 2>&1 && /tmp/tiku_dcmipp_axi_host_test >/dev/null 2>&1 \
+	     && echo "dcmipp AXI host test: OK" \
+	     || { echo "dcmipp AXI host test: FAILED -- tests/tiku_dcmipp_axi_host_test.c"; rc=1; }; \
+	   rm -f /tmp/tiku_dcmipp_axi_host_test; \
+	   cc -Wall -Wextra -I. -o /tmp/tiku_stm32n6570_imx335_test \
+	     tests/tiku_stm32n6570_imx335_test.c drivers/stm32n6/imx335/tiku_stm32n6570_imx335.c \
+	     >/dev/null 2>&1 && /tmp/tiku_stm32n6570_imx335_test >/dev/null 2>&1 \
+	     && echo "stm32n6570-dk IMX335 host test: OK" \
+	     || { echo "stm32n6570-dk IMX335 host test: FAILED -- tests/tiku_stm32n6570_imx335_test.c"; rc=1; }; \
+	   rm -f /tmp/tiku_stm32n6570_imx335_test; \
+	   for b in NUCLEO_N657X0Q STM32N6570_DK; do \
+	     cc -Wall -Wextra -I. -DTIKU_DEVICE_STM32N6 -DTIKU_BOARD_$${b} \
+	       -DTIKU_STM32N6_I2C_HOST_TEST -DI2C_POLL_SPINS=32 \
+	       -o /tmp/tiku_stm32n6_i2c_host_test tests/tiku_stm32n6_i2c_host_test.c \
+	       arch/stm32n6/tiku_i2c_arch.c >/dev/null 2>&1 \
+	       && /tmp/tiku_stm32n6_i2c_host_test >/dev/null 2>&1 \
+	       && echo "stm32n6 I2C host test ($${b}): OK" \
+	       || { echo "stm32n6 I2C host test ($${b}): FAILED"; rc=1; }; \
+	     rm -f /tmp/tiku_stm32n6_i2c_host_test; \
+	   done; \
+	   else \
+	     echo "tests host tests: SKIPPED -- no tests/ checkout"; \
+	   fi; \
 	 else \
 	   echo "usb host checks: SKIPPED -- no host C compiler"; \
 	 fi; \
@@ -3577,7 +3871,7 @@ $(TARGET): $(OBJS) $(PLATFORM_STAMP) $(NOSYS_FIXED) $(TIKU_LDSCRIPTS)
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+	$(CC) $(CFLAGS) $(if $(filter $<,$(TIKU_NPU_PIC_SRCS)),$(TIKU_NPU_PIC_CFLAGS),) -MMD -MP -c -o $@ $<
 
 # Assembly-source rule. Used by firmware-blob wrappers that pull in
 # binary data via .incbin (see drivers/wifi/cyw43/firmware.S).
@@ -3623,12 +3917,26 @@ STM32N6_CUBE   ?= $(firstword $(foreach d,$(STM32N6_CUBE_CANDIDATES),\
                     $(if $(wildcard $(d)/STM32_SigningTool_CLI),$(d))))
 STM32N6_SIGN   ?= $(STM32N6_CUBE)/STM32_SigningTool_CLI
 STM32N6_PROG   ?= $(STM32N6_CUBE)/STM32_Programmer_CLI
-# FSBL partition ID advertised by the ROM's DFU interface.
+# External-flash and SRAM addresses for the Nucleo boot/debug flows.
+STM32N6_APP_ADDR  ?= 0x70000000
+STM32N6_SRAM_ADDR ?= 0x34180400
+
+# DFU FSBL dev boot path - for debug builds using the boot ROM.
 STM32N6_PART   ?= 0x01
 
-# Recipe text that prints where CubeProgrammer was looked for and how to set
-# STM32N6_CUBE, then fails.  Only the sign, flash and dfu-reset recipes call
-# it, so main.elf and main.bin build on a host without CubeProgrammer.
+# The raw model slot begins at OSPI2's 0x70000000 window plus the 0x00880000
+# physical slot offset.  The file is the unchanged ST relocatable image; its
+# length and CRC are carried by the generated model manifest.
+STM32N6_MODEL_RAW ?= data/npu/network_rel.bin
+STM32N6_MODEL_ADDR ?= 0x70880000
+# NUEL is the short spelling used by ST's Nucleo examples.  An explicit
+# STM32N6_NUEL/NUEL override wins; otherwise use the stock Nucleo loader from
+# the selected CubeProgrammer installation.
+STM32N6_NUEL       ?= $(if $(strip $(NUEL)),$(NUEL),$(STM32N6_CUBE)/ExternalLoader/MX25UM51245G_STM32N6570-NUCLEO.stldr)
+
+# One message naming the fix, rather than a 127 from the shell.  A recipe,
+# not an $(error): the ELF and the .bin are still worth building on a host
+# with no CubeProgrammer, and only signing and flashing actually need it.
 define STM32N6_NEED_CUBE
 	echo "stm32n6: CubeProgrammer not found -- cannot $(1)."; \
 	 echo "  looked in:"; \
@@ -3636,6 +3944,35 @@ define STM32N6_NEED_CUBE
 	 echo "  install it, or point at it:"; \
 	 echo "    make MCU=stm32n6 STM32N6_CUBE=/path/to/bin $(1)"; \
 	 exit 1
+endef
+
+# Validate every input before the first external-flash write.  This prevents a
+# missing model or loader from leaving a newly programmed application paired
+# with an old model.
+define STM32N6_VALIDATE_FLASH
+	test -x "$(STM32N6_PROG)" || { $(call STM32N6_NEED_CUBE,flash); }; \
+	test -f "$(STM32N6_NUEL)" || { \
+	    echo "stm32n6: external loader not found: $(STM32N6_NUEL)"; \
+	    echo "  set STM32N6_NUEL=/absolute/path/to/MX25UM51245G_STM32N6570-NUCLEO.stldr"; \
+	    exit 1; \
+	}; \
+	test -f "$(TARGET_SIGNED)" || { \
+	    echo "stm32n6: signed application not found: $(TARGET_SIGNED)"; \
+	    exit 1; \
+	}
+endef
+
+define STM32N6_VALIDATE_MODEL_FLASH
+	test -x "$(STM32N6_PROG)" || { $(call STM32N6_NEED_CUBE,model-flash); }; \
+	test -f "$(STM32N6_NUEL)" || { \
+	    echo "stm32n6: external loader not found: $(STM32N6_NUEL)"; \
+	    echo "  set STM32N6_NUEL=/absolute/path/to/MX25UM51245G_STM32N6570-NUCLEO.stldr"; \
+	    exit 1; \
+	}; \
+	test -f "$(STM32N6_MODEL_RAW)" || { \
+	    echo "stm32n6: raw model not found: $(STM32N6_MODEL_RAW)"; \
+	    exit 1; \
+	}
 endef
 
 $(TARGET_BIN): $(TARGET)
@@ -3648,9 +3985,19 @@ $(TARGET_BIN): $(TARGET)
 $(TARGET_SIGNED): $(TARGET_BIN)
 	@test -x "$(STM32N6_SIGN)" || { $(call STM32N6_NEED_CUBE,sign); }
 	@rm -f $@
-	@$(STM32N6_SIGN) -bin $< -nk -of 0x80000000 -t fsbl -hv 2.3 -align -s -o $@ \
+	@"$(STM32N6_SIGN)" -bin $< -nk -of 0x80000000 -t fsbl -hv 2.3 -align -s -o $@ \
 	    < /dev/null > /dev/null
 	@echo "  [sign]  $< -> $@"
+
+ifeq ($(TIKU_NPU_ENABLE),1)
+# Program the unchanged ST image directly into the mapped raw model slot.
+stm32n6-model-flash: $(STM32N6_MODEL_RAW)
+	@$(call STM32N6_VALIDATE_MODEL_FLASH)
+	@echo "Flashing $(STM32N6_MODEL_RAW) -> OSPI $(STM32N6_MODEL_ADDR) via external loader..."
+	@"$(STM32N6_PROG)" -c port=SWD mode=HOTPLUG \
+	    -el "$(STM32N6_NUEL)" -hardRst \
+	    -w "$(STM32N6_MODEL_RAW)" "$(STM32N6_MODEL_ADDR)" -v
+endif
 endif
 
 # ESP32-C61: esptool turns the ELF into the image format the ROM loader
@@ -4044,15 +4391,30 @@ endif
 
 else ifeq ($(TIKU_PLATFORM),stm32n6)
 
-# Load over the ROM's DFU interface, which needs development boot (BOOT1 in
-# position 2-3) and both USB-C ports connected.  -g starts the image, the
-# ROM's DFU interface goes away, and the programmer reports a reconnect
-# timeout.  The leading `-` makes make ignore the programmer's exit status,
-# so a failed write also reports success.
+# Boot-from-flash flow.  The signed TikuOS image is the FSBL: CubeProgrammer
+# writes it at external-flash base, then writes the optional packaged model in
+# the reserved OSPI model slot.  The user must switch the board to boot-from-
+# flash mode and power-cycle after this recipe completes.
 flash: all
-	@test -x "$(STM32N6_PROG)" || { $(call STM32N6_NEED_CUBE,flash); }
-	-@$(STM32N6_PROG) -c port=usb1 -w $(TARGET_SIGNED) $(STM32N6_PART) \
-	    -g $(STM32N6_PART)
+	@$(call STM32N6_VALIDATE_FLASH)
+	@echo "Flashing $(TARGET_SIGNED) -> external NOR $(STM32N6_APP_ADDR) via external loader..."
+	@"$(STM32N6_PROG)" -c port=SWD mode=HOTPLUG \
+	    -el "$(STM32N6_NUEL)" -hardRst \
+	    -w "$(TARGET_SIGNED)" "$(STM32N6_APP_ADDR)" -v
+ifeq ($(TIKU_NPU_ENABLE),1)
+	$(MAKE) --no-print-directory stm32n6-model-flash
+endif
+	@echo "STM32N6 flash programming complete."
+	@echo "  Switch the Nucleo board from development boot to boot-from-flash."
+	@echo "  Power-cycle the board to boot the FSBL/application from external NOR."
+
+# Development/debug flow. Load the application image into SRAM via USB-DFU.
+debug: $(TARGET_SIGNED)
+	@test -x "$(STM32N6_PROG)" || { $(call STM32N6_NEED_CUBE,debug); }
+	@echo "Loading $(TARGET_SIGNED) into SRAM for debug..."
+	@"$(STM32N6_PROG)" -c port=usb1 \
+	    -d "$(TARGET_SIGNED)" "$(STM32N6_PART)" -g "$(STM32N6_PART)"
+	@echo "Debug image loaded into volatile SRAM; external NOR was not modified."
 
 run: flash
 
@@ -4061,11 +4423,14 @@ run: flash
 # next load.
 dfu-reset:
 	@test -x "$(STM32N6_PROG)" || { $(call STM32N6_NEED_CUBE,dfu-reset); }
-	@$(STM32N6_PROG) -c port=SWD mode=UR -hardRst
+	@"$(STM32N6_PROG)" -c port=SWD mode=UR -hardRst
 
 erase:
-	@echo "stm32n6: nothing to erase -- the image lives in SRAM, so a reset"
-	@echo "  (make dfu-reset) already clears it."
+	@echo "stm32n6: erase is intentionally not automatic."
+	@echo "  External NOR contains the FSBL, /data, and the model slot."
+	@echo "  Use STM32CubeProgrammer with an explicit range if those contents"
+	@echo "  really need to be removed; a reset only clears the volatile SRAM"
+	@echo "  debug image (make dfu-reset)."
 
 else ifeq ($(TIKU_PLATFORM),ra8p1)
 

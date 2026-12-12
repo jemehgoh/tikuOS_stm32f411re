@@ -16,13 +16,11 @@
 #include <stdarg.h>
 #include <stddef.h>
 
+#include <arch/stm32n6/tiku_device_select.h>
+
 #include "tiku_uart_arch.h"
 #include "tiku_gpio_arch.h"
 #include "tiku_stm32n6_regs.h"
-
-#ifndef TIKU_BOARD_UART_BAUD
-#define TIKU_BOARD_UART_BAUD    115200UL
-#endif
 
 #define UART_BASE               STM32N6_USART1_BASE
 
@@ -52,10 +50,11 @@ void tiku_uart_init(void) {
         }
     }
 
-    tiku_stm32n6_gpio_init_alt(STM32N6_GPIO_PORT_E, STM32N6_USART1_TX_PIN,
-                               STM32N6_USART1_AF);
-    tiku_stm32n6_gpio_init_alt(STM32N6_GPIO_PORT_E, STM32N6_USART1_RX_PIN,
-                               STM32N6_USART1_AF);
+    TIKU_BOARD_UART_PINS_INIT();
+    tiku_stm32n6_gpio_init_alt(TIKU_BOARD_UART_PORT, TIKU_BOARD_UART_TX_PIN,
+                               TIKU_BOARD_UART_AF);
+    tiku_stm32n6_gpio_init_alt(TIKU_BOARD_UART_PORT, TIKU_BOARD_UART_RX_PIN,
+                               TIKU_BOARD_UART_AF);
 
     /* Kernel clock select must be set while the peripheral is disabled. */
     uint32_t ccipr = TIKU_REG32(STM32N6_RCC_CCIPR13);
@@ -88,14 +87,40 @@ void tiku_uart_init(void) {
         STM32N6_USART_CR1_UE | STM32N6_USART_CR1_TE | STM32N6_USART_CR1_RE;
 }
 
-void tiku_uart_putc(char c) {
+static int uart_putc_status(char c) {
     unsigned long spins = UART_TX_SPINS;
     while ((TIKU_REG32(STM32N6_USART_ISR(UART_BASE)) & STM32N6_USART_ISR_TXE) == 0UL) {
         if (--spins == 0UL) {
-            return;
+            return -1;
         }
     }
     TIKU_REG32(STM32N6_USART_TDR(UART_BASE)) = (uint32_t)(unsigned char)c;
+    return 0;
+}
+
+void tiku_uart_putc(char c) {
+    (void)uart_putc_status(c);
+}
+
+int tiku_uart_write(const void *buffer, size_t length) {
+    const unsigned char *bytes = (const unsigned char *)buffer;
+    size_t sent = 0U;
+
+    if (buffer == NULL && length != 0U) {
+        return -1;
+    }
+
+    while (sent < length) {
+        if (uart_putc_status((char)bytes[sent]) != 0) {
+            break;
+        }
+        sent++;
+    }
+
+    if (sent == 0U && length != 0U) {
+        return -1;
+    }
+    return (int)sent;
 }
 
 void tiku_uart_puts(const char *s) {

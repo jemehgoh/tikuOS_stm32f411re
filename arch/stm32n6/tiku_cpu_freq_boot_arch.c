@@ -15,8 +15,16 @@
 
 #include <stddef.h>
 
+#include <arch/stm32n6/tiku_device_select.h>
+
 #include "tiku_cpu_freq_boot_arch.h"
+#include "tiku_cycles_arch.h"
+#include "tiku_debug_arch.h"
 #include "tiku_gpio_arch.h"
+#if (TIKU_DRV_HSPI_ENABLE + 0)
+#include "tiku_hspi_arch.h"
+#endif
+#include "tiku_ospi_arch.h"
 #include "tiku_timer_arch.h"
 #include "tiku_stm32n6_regs.h"
 
@@ -24,6 +32,11 @@
 #define HSI_READY_SPINS     1000000UL
 
 void tiku_cpu_boot_stm32n6_init(void) {
+#if (TIKU_BOARD_DEBUG_OPEN + 0)
+    /* First, so the PMU may count from the start; see the board header. */
+    (void)tiku_stm32n6_debug_open();
+#endif
+
     TIKU_REG32(STM32N6_RCC_CR) |= STM32N6_RCC_CR_HSION;
 
     unsigned long spins = HSI_READY_SPINS;
@@ -82,10 +95,9 @@ static unsigned long cpu_measure_hz(void) {
         return 0UL;
     }
 
-    /* The LAR unlock is harmless where LAR reads as zero and ignores writes. */
-    TIKU_REG32(STM32N6_DWT_LAR)   = STM32N6_DWT_LAR_KEY;
-    TIKU_REG32(STM32N6_SCB_DEMCR) |= STM32N6_SCB_DEMCR_TRCENA;
-    TIKU_REG32(STM32N6_DWT_CTRL)  |= STM32N6_DWT_CTRL_CYCCNTENA;
+    /* This can run before tiku_cycles_init(); enabling twice is harmless.
+     * A core without CYCCNT reads 0 cycles below, which is handled. */
+    (void)tiku_cycles_arch_enable();
 
     uint32_t start = cpu_lptim_count();
     cpu_cal_spin(20000UL);              /* confirm the counter is advancing */
@@ -167,15 +179,24 @@ int tiku_cpu_stm32n6_clock_has_fault(void) {
 #define PLL_VCO_NOMINAL_MHZ 1200U
 #define PLL_OVERDRIVE_MHZ   800U
 
-/* Bus dividers for each VCO: IC2 and IC11 give 400 MHz at both, and IC6
- * stays at or below ST's 300 MHz, so a core-rate change never over-clocks a
- * bus.  SYSCLK is 400 MHz and AHB half of it. */
+/* Bus dividers for each VCO.  IC2 gives the 400 MHz system bus at both, and
+ * AHB is half of it.  IC6 (the NPU) and IC11 (the NPU RAMs) take these PLL1
+ * dividers without TIKU_STM32N6_NPU_CLK_800, or when PLL2 does not lock; they
+ * are the original conservative rates.  ST's own nominal-voltage
+ * configuration runs both at 800 MHz, so the limit is not 300 MHz. */
 #define BUS_IC2_AT_1200     3U       /* 400 MHz */
 #define BUS_IC6_AT_1200     4U       /* 300 MHz */
 #define BUS_IC11_AT_1200    3U       /* 400 MHz */
 #define BUS_IC2_AT_1600     4U       /* 400 MHz */
-#define BUS_IC6_AT_1600     6U       /* 267 MHz, under ST's 300 */
+#define BUS_IC6_AT_1600     6U       /* 267 MHz */
 #define BUS_IC11_AT_1600    4U       /* 400 MHz */
+
+/* PLL2, for the NPU and its RAMs: HSI (64 MHz) / 2 = 32 MHz reference times
+ * 25 = an 800 MHz VCO with both post-dividers at 1, ST's settings for a PLL
+ * at that rate.  IC6 and IC11 then divide by 1.  It is independent of PLL1,
+ * so a core-rate change never moves it. */
+#define PLL2_REF_DIV_M      2U
+#define PLL2_N              25U
 
 /* Polls of a clock status bit before a wait gives up. */
 #define CLK_SWITCH_SPINS    1000000UL
@@ -229,32 +250,124 @@ static void clk_select_source(uint32_t src, int with_sys) {
 }
 
 /**
- * @brief Program one IC divider from PLL1 and enable it.
+ * @brief Program one IC divider from a chosen PLL and enable it.
  *
  * @param ic   Divider index, 1-based
+ * @param sel  STM32N6_IC_SEL_PLL1 .. STM32N6_IC_SEL_PLL4
  * @param div  Division factor, 1 to 256
  */
-static void clk_set_ic(unsigned ic, unsigned div) {
+static void clk_set_ic_src(unsigned ic, uint32_t sel, unsigned div) {
     uint32_t cfg = TIKU_REG32(STM32N6_RCC_ICCFGR(ic));
     cfg &= ~(STM32N6_IC_INT_MSK | STM32N6_IC_SEL_MSK);
-    cfg |= (STM32N6_IC_SEL_PLL1 << STM32N6_IC_SEL_POS);
+    cfg |= (sel << STM32N6_IC_SEL_POS);
     cfg |= (((uint32_t)div - 1UL) << STM32N6_IC_INT_POS);
     TIKU_REG32(STM32N6_RCC_ICCFGR(ic)) = cfg;
     TIKU_REG32(STM32N6_RCC_DIVENR) |= (1UL << (ic - 1U));
 }
 
+/** @brief Program one IC divider from PLL1 and enable it. */
+static void clk_set_ic(unsigned ic, unsigned div) {
+    clk_set_ic_src(ic, STM32N6_IC_SEL_PLL1, div);
+}
+
+/* Set when the knob is on but PLL2 did not lock, so IC6 and IC11 stayed on
+ * their PLL1 dividers.  Read back by the clock probe. */
+static uint8_t npu_clk_fault;
+
+#if TIKU_STM32N6_NPU_CLK_800
+/**
+ * @brief Start PLL2 at 800 MHz from HSI, unless it already runs that way.
+ *
+ * Nothing may be using PLL2 while it is reconfigured.  Both callers have the
+ * core and the buses parked on HSI, and the only users of PLL2 are IC6 and
+ * IC11, which belong to that group.
+ *
+ * @return 1 when PLL2 is locked at 800 MHz, 0 when it did not lock (it is
+ *         then switched off again)
+ */
+static int clk_pll2_start(void) {
+    const uint32_t cfg1_mask = STM32N6_PLL2_DIVM_MSK | STM32N6_PLL2_DIVN_MSK |
+                               STM32N6_PLL2_SEL_MSK | STM32N6_PLL2_BYP;
+    /* SEL 0 selects HSI and the bypass bit stays clear. */
+    const uint32_t cfg1_want = ((uint32_t)PLL2_REF_DIV_M << STM32N6_PLL2_DIVM_POS) |
+                               ((uint32_t)PLL2_N << STM32N6_PLL2_DIVN_POS);
+    const uint32_t cfg3_mask = STM32N6_PLL2_PDIV1_MSK | STM32N6_PLL2_PDIV2_MSK |
+                               STM32N6_PLL2_PDIVEN;
+    const uint32_t cfg3_want = (1UL << STM32N6_PLL2_PDIV1_POS) |
+                               (1UL << STM32N6_PLL2_PDIV2_POS) |
+                               STM32N6_PLL2_PDIVEN;
+    uint32_t cfg;
+
+    if ((TIKU_REG32(STM32N6_RCC_CR) & STM32N6_RCC_CR_PLL2ON) != 0UL &&
+        (TIKU_REG32(STM32N6_RCC_SR) & STM32N6_RCC_SR_PLL2RDY) != 0UL &&
+        (TIKU_REG32(STM32N6_RCC_PLL2CFGR1) & cfg1_mask) == cfg1_want &&
+        (TIKU_REG32(STM32N6_RCC_PLL2CFGR2) & 0xFFFFFFUL) == 0UL &&
+        (TIKU_REG32(STM32N6_RCC_PLL2CFGR3) & cfg3_mask) == cfg3_want) {
+        return 1;
+    }
+
+    if ((TIKU_REG32(STM32N6_RCC_CR) & STM32N6_RCC_CR_PLL2ON) != 0UL) {
+        TIKU_REG32(STM32N6_RCC_CR) &= ~STM32N6_RCC_CR_PLL2ON;
+        if (!clk_wait_clear(STM32N6_RCC_SR, STM32N6_RCC_SR_PLL2RDY)) {
+            return 0;
+        }
+    }
+
+    cfg = TIKU_REG32(STM32N6_RCC_PLL2CFGR1);
+    cfg &= ~cfg1_mask;
+    cfg |= cfg1_want;
+    TIKU_REG32(STM32N6_RCC_PLL2CFGR1) = cfg;
+    TIKU_REG32(STM32N6_RCC_PLL2CFGR2) = 0UL;            /* integer mode */
+    cfg = TIKU_REG32(STM32N6_RCC_PLL2CFGR3);
+    cfg &= ~cfg3_mask;
+    cfg |= cfg3_want | STM32N6_PLL2_MODSSDIS;
+    TIKU_REG32(STM32N6_RCC_PLL2CFGR3) = cfg;
+
+    TIKU_REG32(STM32N6_RCC_CR) |= STM32N6_RCC_CR_PLL2ON;
+    if (!clk_wait_set(STM32N6_RCC_SR, STM32N6_RCC_SR_PLL2RDY)) {
+        TIKU_REG32(STM32N6_RCC_CR) &= ~STM32N6_RCC_CR_PLL2ON;
+        return 0;
+    }
+    return 1;
+}
+#endif /* TIKU_STM32N6_NPU_CLK_800 */
+
+/**
+ * @brief Set IC6 (the NPU) and IC11 (the NPU RAMs).
+ *
+ * With TIKU_STM32N6_NPU_CLK_800 both run from PLL2 at 800 MHz.  If PLL2 does
+ * not lock, or without the knob, they divide PLL1 as they always did.  Called
+ * while the core and buses are parked on HSI, after PLL1 has locked.
+ *
+ * @param overdrive  Non-zero when PLL1 runs at 1600 MHz
+ */
+static void clk_set_npu_ics(int overdrive) {
+#if TIKU_STM32N6_NPU_CLK_800
+    if (clk_pll2_start()) {
+        clk_set_ic_src(6U,  STM32N6_IC_SEL_PLL2, 1U);
+        clk_set_ic_src(11U, STM32N6_IC_SEL_PLL2, 1U);
+        npu_clk_fault = 0U;
+        return;
+    }
+    npu_clk_fault = 1U;
+#endif
+    clk_set_ic(6U,  overdrive ? BUS_IC6_AT_1600  : BUS_IC6_AT_1200);
+    clk_set_ic(11U, overdrive ? BUS_IC11_AT_1600 : BUS_IC11_AT_1200);
+}
+
 /**
  * @brief Move the core supply between the nominal and overdrive rails.
  *
- * The board's SMPS is driven from PB12 and the regulator range from PWR, and
- * both must settle before the core may run above the nominal range.
+ * The board's SMPS control and the regulator range from PWR must both settle
+ * before the core may run above the nominal range.
  *
  * @param high  Non-zero to select overdrive
  */
 static void clk_set_voltage(int high) {
-    tiku_stm32n6_gpio_init_output(STM32N6_GPIO_PORT_B, STM32N6_SMPS_OVD_PIN);
-    tiku_stm32n6_gpio_set(STM32N6_GPIO_PORT_B, STM32N6_SMPS_OVD_PIN,
-                          high ? 1U : 0U);
+    tiku_stm32n6_gpio_init_output(TIKU_BOARD_SMPS_PORT, TIKU_BOARD_SMPS_PIN);
+    tiku_stm32n6_gpio_set(TIKU_BOARD_SMPS_PORT, TIKU_BOARD_SMPS_PIN,
+                          high ? TIKU_BOARD_SMPS_ON_LEVEL
+                               : (TIKU_BOARD_SMPS_ON_LEVEL ? 0U : 1U));
 
     if (high) {
         TIKU_REG32(STM32N6_PWR_VOSCR) |= STM32N6_PWR_VOSCR_VOS;
@@ -275,9 +388,21 @@ int tiku_cpu_freq_stm32n6_supported(unsigned int mhz) {
             (PLL_VCO_NOMINAL_MHZ % mhz) == 0U) ? 1 : 0;
 }
 
+int tiku_cpu_freq_stm32n6_blocked(void) {
+#if (TIKU_DRV_HSPI_ENABLE + 0)
+    if (tiku_hspi_ready()) {
+        return 1;
+    }
+#endif
+    return tiku_ospi_window_held();
+}
+
 void tiku_cpu_freq_stm32n6_init(unsigned int mhz) {
     if (!tiku_cpu_freq_stm32n6_supported(mhz)) {
         return;
+    }
+    if (tiku_cpu_freq_stm32n6_blocked()) {
+        return;                 /* an inference is reading the NOR window */
     }
 
     /* HSI backs every transition, so it must be up before anything moves. */
@@ -339,8 +464,7 @@ void tiku_cpu_freq_stm32n6_init(unsigned int mhz) {
 
     clk_set_ic(1U, ic1_div);
     clk_set_ic(2U,  overdrive ? BUS_IC2_AT_1600  : BUS_IC2_AT_1200);
-    clk_set_ic(6U,  overdrive ? BUS_IC6_AT_1600  : BUS_IC6_AT_1200);
-    clk_set_ic(11U, overdrive ? BUS_IC11_AT_1600 : BUS_IC11_AT_1200);
+    clk_set_npu_ics(overdrive);
 
     /* AHB at half of SYSCLK and the APB buses undivided, ST's ratios. */
     uint32_t cfgr2 = TIKU_REG32(STM32N6_RCC_CFGR2);
@@ -378,32 +502,113 @@ int tiku_cpu_stm32n6_boot_rate_supported(unsigned long hz) {
         && boot_pll % hz == 0 && boot_pll / hz <= 256UL;
 }
 
-void tiku_cpu_stm32n6_boot_divide(unsigned long hz) {
-    tiku_stm32n6_clock_t p;
+/**
+ * @brief Move the core to @p hz by rewriting IC1 alone.
+ *
+ * Parks the core on HSI, sets the IC1 divider (@p hz of 64 MHz leaves it on
+ * HSI), and switches back.  PLL1, the bus clocks, the XSPI clocks and the core
+ * voltage do not change.  The cached rates are cleared either way.
+ *
+ * @return 0 on success, TIKU_STM32N6_FREQ_IO when the park did not take
+ */
+static int clk_core_divide(unsigned long hz, const tiku_stm32n6_clock_t *p) {
     unsigned long div;
-    if (!tiku_cpu_stm32n6_boot_rate_supported(hz)) return;
-    tiku_cpu_stm32n6_clock_probe(&p);
-    /* Runs after the NOR mirror is restored, with the XSPI window still
-     * mapped: only the core is parked on HSI, and PLL1 and the buses do not
-     * change. */
     clk_select_source(STM32N6_CLKSRC_HSI, 0);
+    stm32n6_measured_hz = 0UL;
+    stm32n6_spin_per_ms = 0UL;
     if (((TIKU_REG32(STM32N6_RCC_CFGR1) >> STM32N6_CFGR1_CPUSWS_POS) & 3UL)
         != STM32N6_CLKSRC_HSI) {
-        /* The park did not take and the core's source is unknown: the
-         * cached rates are cleared and IC1 is left alone. */
-        stm32n6_measured_hz = 0UL;
-        stm32n6_spin_per_ms = 0UL;
-        return;
+        /* The park did not take and the core's source is unknown: IC1 is
+         * left alone. */
+        return TIKU_STM32N6_FREQ_IO;
     }
-    div = (hz != 0UL) ? p.pll1_hz / hz : 0UL;
+    if (hz == STM32N6_HSI_HZ) {
+        return 0;                       /* stay on HSI; the rates read 0 */
+    }
+    div = (hz != 0UL) ? p->pll1_hz / hz : 0UL;
     /* IC1 holds dividers 1 to 256; any other value leaves IC1 as it is. */
     if (div >= 1UL && div <= 256UL) {
         TIKU_REG32(STM32N6_RCC_DIVENR) &= ~1UL;
         clk_set_ic(1U, (unsigned int)div);
     }
     clk_select_source(STM32N6_CLKSRC_IC, 0);
-    stm32n6_measured_hz = 0UL;
+    stm32n6_measured_hz = 0UL;          /* measure again at the new rate */
     stm32n6_spin_per_ms = 0UL;
+    return 0;
+}
+
+void tiku_cpu_stm32n6_boot_divide(unsigned long hz) {
+    tiku_stm32n6_clock_t p;
+    if (!tiku_cpu_stm32n6_boot_rate_supported(hz)) return;
+    tiku_cpu_stm32n6_clock_probe(&p);
+    /* Runs after the NOR mirror is restored, with the XSPI window still
+     * mapped: only the core is parked on HSI, and PLL1 and the buses do not
+     * change. */
+    (void)clk_core_divide(hz, &p);
+}
+
+int tiku_cpu_stm32n6_set_core_hz(unsigned long hz) {
+    tiku_stm32n6_clock_t p;
+    uint32_t primask;
+    int rc;
+
+    if (hz != STM32N6_HSI_HZ && !tiku_cpu_stm32n6_boot_rate_supported(hz)) {
+        return TIKU_STM32N6_FREQ_INVAL;
+    }
+    tiku_cpu_stm32n6_clock_probe(&p);
+    if (hz != STM32N6_HSI_HZ && !p.pll1_ready) {
+        return TIKU_STM32N6_FREQ_INVAL;
+    }
+
+    /* Masked, so the microseconds the core spends on HSI are not stretched by
+     * an ISR, and so no inference can take the NOR window between the check
+     * and the switch (tiku_npu_run() holds it from thread context). */
+    __asm__ volatile ("mrs %0, primask\n\tcpsid i" : "=r" (primask) : : "memory");
+    if (tiku_ospi_window_held()) {
+        rc = TIKU_STM32N6_FREQ_BUSY;
+    } else {
+        rc = clk_core_divide(hz, &p);
+    }
+    __asm__ volatile ("msr primask, %0" : : "r" (primask) : "memory");
+    return rc;
+}
+
+/**
+ * @brief Output rate of PLL @p n (1 to 4) in Hz, decoded from RCC.
+ *
+ * @return 0 when the PLL is not locked, is not sourced from HSI, or runs in
+ *         fractional mode (those are not decoded)
+ */
+static unsigned long clk_pll_out_hz(unsigned n) {
+    uint32_t base = STM32N6_RCC_PLL1CFGR1 + (uint32_t)(n - 1U) * 0x10UL;
+    uint32_t c1 = TIKU_REG32(base);
+    uint32_t c2 = TIKU_REG32(base + 0x4U);
+    uint32_t c3 = TIKU_REG32(base + 0x8U);
+    unsigned long m = (c1 >> STM32N6_PLL1_DIVM_POS) & 0x3FUL;
+    unsigned long mul = (c1 >> STM32N6_PLL1_DIVN_POS) & 0xFFFUL;
+    unsigned long p1 = (c3 >> STM32N6_PLL1_PDIV1_POS) & 7UL;
+    unsigned long p2 = (c3 >> STM32N6_PLL1_PDIV2_POS) & 7UL;
+
+    if ((TIKU_REG32(STM32N6_RCC_SR) & (1UL << (7U + n))) == 0UL ||
+        ((c1 >> STM32N6_PLL1_SEL_POS) & 7UL) != 0UL ||
+        (c1 & STM32N6_PLL1_BYP) != 0UL || (c2 & 0xFFFFFFUL) != 0UL ||
+        m == 0UL) {
+        return 0UL;
+    }
+    return ((tiku_cpu_stm32n6_smclk_get_hz() / m) * mul) /
+           ((p1 ? p1 : 1UL) * (p2 ? p2 : 1UL));
+}
+
+/** @brief Read IC @p ic: its PLL (0 to 3), divider and output rate. */
+static void clk_read_ic(unsigned ic, uint8_t *sel, uint16_t *div,
+                        unsigned long *hz) {
+    uint32_t cfg = TIKU_REG32(STM32N6_RCC_ICCFGR(ic));
+    unsigned s = (unsigned)((cfg & STM32N6_IC_SEL_MSK) >> STM32N6_IC_SEL_POS);
+    unsigned d = (unsigned)(((cfg & STM32N6_IC_INT_MSK) >> STM32N6_IC_INT_POS) + 1UL);
+
+    *sel = (uint8_t)s;
+    *div = (uint16_t)d;
+    *hz = clk_pll_out_hz(s + 1U) / d;
 }
 
 void tiku_cpu_stm32n6_clock_probe(tiku_stm32n6_clock_t *out) {
@@ -446,4 +651,36 @@ void tiku_cpu_stm32n6_clock_probe(tiku_stm32n6_clock_t *out) {
     case 3:  out->cpu_hz = (out->ic1_div != 0U) ? (out->pll1_hz / out->ic1_div) : 0UL; break;
     default: out->cpu_hz = 0UL; break;   /* MSI/HSE rates are not tracked */
     }
+
+    /* PLL2 and the dividers that feed the NPU and the external memories. */
+    uint32_t q1 = TIKU_REG32(STM32N6_RCC_PLL2CFGR1);
+    uint32_t q3 = TIKU_REG32(STM32N6_RCC_PLL2CFGR3);
+    uint32_t ccipr6 = TIKU_REG32(STM32N6_RCC_CCIPR6);
+    unsigned long hz3;
+
+    out->pll2_on    = (TIKU_REG32(STM32N6_RCC_CR) & STM32N6_RCC_CR_PLL2ON) ? 1U : 0U;
+    out->pll2_ready = (TIKU_REG32(STM32N6_RCC_SR) & STM32N6_RCC_SR_PLL2RDY) ? 1U : 0U;
+    out->pll2_src   = (uint8_t)((q1 >> STM32N6_PLL2_SEL_POS) & 7UL);
+    out->pll2_m     = (uint16_t)((q1 >> STM32N6_PLL2_DIVM_POS) & 0x3FUL);
+    out->pll2_n     = (uint16_t)((q1 >> STM32N6_PLL2_DIVN_POS) & 0xFFFUL);
+    out->pll2_frac  = TIKU_REG32(STM32N6_RCC_PLL2CFGR2) & 0xFFFFFFUL;
+    out->pll2_p1    = (uint8_t)((q3 >> STM32N6_PLL2_PDIV1_POS) & 7UL);
+    out->pll2_p2    = (uint8_t)((q3 >> STM32N6_PLL2_PDIV2_POS) & 7UL);
+    out->pll2_hz    = clk_pll_out_hz(2U);
+
+    unsigned long hz4;
+
+    clk_read_ic(3U,  &out->ic3_sel,  &out->ic3_div,  &hz3);
+    clk_read_ic(4U,  &out->ic4_sel,  &out->ic4_div,  &hz4);
+    clk_read_ic(6U,  &out->ic6_sel,  &out->ic6_div,  &out->npu_hz);
+    clk_read_ic(11U, &out->ic11_sel, &out->ic11_div, &out->npuram_hz);
+    out->xspi_hz = hz3;
+    out->xspi1_on_ic3 = ((ccipr6 & STM32N6_CCIPR6_XSPI1SEL_MSK) ==
+                         STM32N6_CCIPR6_XSPI1SEL_IC3) ? 1U : 0U;
+    out->xspi1_on_ic4 = ((ccipr6 & STM32N6_CCIPR6_XSPI1SEL_MSK) ==
+                         STM32N6_CCIPR6_XSPI1SEL_IC4) ? 1U : 0U;
+    out->xspi1_hz = out->xspi1_on_ic4 ? hz4 : (out->xspi1_on_ic3 ? hz3 : 0UL);
+    out->xspi2_on_ic3 = ((ccipr6 & STM32N6_CCIPR6_XSPI2SEL_MSK) ==
+                         STM32N6_CCIPR6_XSPI2SEL_IC3) ? 1U : 0U;
+    out->npu_clk_fault = npu_clk_fault;
 }

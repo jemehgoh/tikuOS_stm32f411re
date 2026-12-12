@@ -19,8 +19,19 @@
 
 #include "tiku_boot.h"
 #if defined(PLATFORM_STM32N6)
-#include <arch/stm32n6/tiku_xspi_arch.h>
+#include <arch/stm32n6/tiku_ospi_arch.h>
 #include <arch/stm32n6/tiku_sram_arch.h>
+#if defined(TIKU_HAS_NPU) && TIKU_HAS_NPU
+#include <arch/stm32n6/tiku_npu_mem.h>
+#endif
+#include <arch/stm32n6/tiku_device_select.h>
+/* The DK's XSPI1 PSRAM joins the tier allocator at boot (H5) when the driver
+ * is built and the board asks for the tier. */
+#if (TIKU_DRV_HSPI_ENABLE + 0) && (TIKU_BOARD_HSPI_TIER + 0)
+#define TIKU_BOOT_HSPI_TIER 1
+#include <arch/stm32n6/tiku_hspi_arch.h>
+#include <hal/tiku_printf_hal.h>
+#endif
 #elif defined(PLATFORM_ESP32C61)
 #include <arch/esp32c61/tiku_flash_arch.h>
 #include <arch/esp32c61/tiku_psram_arch.h>
@@ -30,6 +41,7 @@
 #include "kernel/cpu/tiku_common.h"
 #include "kernel/memory/tiku_mem.h"
 #include "kernel/timers/tiku_clock.h"
+#include "kernel/timers/tiku_cycles.h"
 #include "kernel/scheduler/tiku_sched.h"
 #include "hal/tiku_cpu.h"        /* tiku_cpu_irq_enable() at boot-complete */
 #if defined(PLATFORM_MSP430)
@@ -215,10 +227,13 @@ static int
 tiku_boot_init_memory(void)
 {
 #if defined(PLATFORM_STM32N6)
-    /* The XSPI NOR starts first: tiku_mem_init() restores the durable mirror
-     * from it.  When it fails, boot continues from SRAM and the durable
-     * region keeps its reset contents. */
-    (void)tiku_xspi_init();
+    /* External NOR first: the durable mirror is restored from it inside
+     * tiku_mem_init(), so the controller has to be live before that runs. A
+     * failure is fatal for this image: the NPU model and durable mirror are
+     * both accessed through the OSPI memory window. */
+    if (tiku_ospi_init() != TIKU_OSPI_OK) {
+        return TIKU_BOOT_ERROR;
+    }
 #elif defined(PLATFORM_ESP32C61)
     /* The flash starts first: tiku_mem_init() restores the durable mirror
      * from it. */
@@ -236,7 +251,27 @@ tiku_boot_init_memory(void)
      * service, which fixes the NVM tier's extent for this boot.  The call is
      * idempotent, so a later one (BASIC, free) does nothing.  MSP430 wires
      * its tier on the first tiku_tier_init() call. */
-    (void)tiku_tier_init();
+    {
+        tiku_mem_err_t tier_result = tiku_tier_init();
+        if (tier_result != TIKU_MEM_OK) {
+            MAIN_PRINTF("Boot: tier init failed (%d)\n", (int)tier_result);
+            return TIKU_BOOT_ERROR;
+        }
+#if defined(PLATFORM_STM32N6) && defined(TIKU_HAS_NPU) && TIKU_HAS_NPU
+        tier_result = tiku_stm32n6_npu_mem_reserve();
+        if (tier_result != TIKU_MEM_OK) {
+            MAIN_PRINTF("Boot: NPU SRAM reservation failed (%d)\n",
+                        (int)tier_result);
+            return TIKU_BOOT_ERROR;
+        }
+#endif
+#if defined(TIKU_BOOT_HSPI_TIER)
+        /* After the NPU reservation, so nothing SRAM-bound can land in PSRAM
+         * first.  Non-fatal: a board without a working PSRAM still boots,
+         * without the tier; the console reports it once it is up. */
+        (void)tiku_hspi_attach();
+#endif
+    }
 #endif
 
     return TIKU_BOOT_SUCCESS;
@@ -252,6 +287,17 @@ tiku_boot_init_peripherals(void)
     /* The UART starts first, so a UART console carries the output of the
      * rest of boot.  The GPIO unlock in tiku_boot_init_cpu() has run. */
     tiku_uart_init();
+
+#if defined(TIKU_BOOT_HSPI_TIER)
+    /* The attach ran in the memory stage, before the console was up. */
+    if (tiku_hspi_tier_attached()) {
+        TIKU_PRINTF("hspi: rc=%d tier=%lu KB\n", (int)tiku_hspi_boot_status(),
+                    (unsigned long)(TIKU_HSPI_TIER_BYTES / 1024UL));
+    } else {
+        TIKU_PRINTF("hspi: rc=%d tier=absent\n",
+                    (int)tiku_hspi_boot_status());
+    }
+#endif
 
 #if defined(PLATFORM_STM32N6) && defined(TIKU_N6_SRAM_PROBE)
     /* The probe prints as it walks the SRAM banks, so it runs after the
@@ -289,6 +335,13 @@ tiku_boot_init_peripherals(void)
 static int
 tiku_boot_init_services(void)
 {
+    /* The cycle counter runs before any process can time with it.  A port
+     * without one carries on: tiku_cycles_available() reports it.  A port
+     * that keeps it off to save power starts it on first use instead. */
+#if !TIKU_CYCLES_ARCH_ON_DEMAND
+    (void)tiku_cycles_init();
+#endif
+
     /* Starts the process subsystem, the htimer and the software timers. */
     tiku_sched_init();
 

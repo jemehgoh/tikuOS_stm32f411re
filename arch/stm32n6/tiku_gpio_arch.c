@@ -76,6 +76,13 @@ void tiku_stm32n6_gpio_init_alt(uint8_t port, uint8_t pin, uint8_t af) {
     gpio_field2(STM32N6_GPIO_MODER(port), pin, STM32N6_GPIO_MODE_ALT);
 }
 
+void tiku_stm32n6_gpio_set_speed(uint8_t port, uint8_t pin, uint8_t speed) {
+    if (!gpio_valid(port, pin)) {
+        return;
+    }
+    gpio_field2(STM32N6_GPIO_OSPEEDR(port), pin, (uint32_t)(speed & 3U));
+}
+
 void tiku_stm32n6_gpio_set(uint8_t port, uint8_t pin, uint8_t value) {
     if (!gpio_valid(port, pin)) {
         return;

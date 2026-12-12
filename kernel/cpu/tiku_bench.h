@@ -25,8 +25,9 @@ typedef uint32_t tiku_bench_time_t;
 /**
  * @brief Select the measurement backend.
  *
- * RP2350 and Ambiq enable the DWT cycle counter and select it when it
- * advances; every other case selects the htimer.
+ * Selects the kernel cycle counter (tiku_cycles) when the port has one and
+ * it advances, starting it if the port keeps it off until used; every
+ * other case selects the htimer.
  */
 void tiku_bench_init(void);
 

@@ -42,6 +42,10 @@ MEMORY
 {
     SRAM   (rwx) : ORIGIN = 0x34180400, LENGTH = 0x3FC00
     AXISRAM (rw) : ORIGIN = 0x341C0000, LENGTH = 0x200000
+    /* AXISRAM1, below the ROM context page at 0x34100000.  Not part of the
+     * SRAM tier and not in the NPU window, so large DMA buffers placed here
+     * (.axisram1) coexist with the Neural-ART reservation. */
+    AXISRAM1 (rw) : ORIGIN = 0x34000000, LENGTH = 0x100000
 }
 
 __sram_start = ORIGIN(SRAM);
@@ -93,6 +97,23 @@ SECTIONS
     __data_load = LOADADDR(.data);
     __datastart = __data_start;
 
+    /* LL-ATON's relocatable-model PIC objects use r9 as the base of the
+     * normal .got section.  Keep the section explicit and export an ordinary
+     * linker symbol: _GLOBAL_OFFSET_TABLE_ has special GOTPC relocation
+     * semantics and is not suitable for the absolute r9 initialization in
+     * the reset path. */
+    .got : ALIGN(4)
+    {
+        __tiku_got_start = .;
+        *(.got)
+    } > SRAM
+
+    .got.plt : ALIGN(4)
+    {
+        *(.got.plt)
+        *(.igot.plt)
+    } > SRAM
+
     .bss (NOLOAD) :
     {
         . = ALIGN(4);
@@ -121,6 +142,17 @@ SECTIONS
         __uninit_end = .;
     } > SRAM
 
+    /* AXISRAM1 buffers (display frame, NN input).  NOLOAD, not zeroed:
+     * tiku_stm32n6_sram_init() powers the bank, and the owner initialises
+     * its contents. */
+    .axisram1 (NOLOAD) : ALIGN(64)
+    {
+        __axisram1_start = .;
+        *(.axisram1*)
+        . = ALIGN(4);
+        __axisram1_end = .;
+    } > AXISRAM1
+
     /* The AXI SRAM above __stack, past the image window the boot ROM loads.
      * NOLOAD: the ROM copies the image only.  tiku_stm32n6_sram_init() must
      * power the banks before the startup code zeroes this section. */
@@ -135,19 +167,49 @@ SECTIONS
     } > AXISRAM
 
     /*
-     * SRAM tier: the rest of the AXI SRAM above .axisram, less a 32 KB
-     * reserve.  The span lies outside every output section, so the startup
-     * code does not zero it, and it moves up as .axisram grows.
+     * SRAM tier: the complete AXI SRAM span above .axisram.  The span lies
+     * outside every output section, so the startup code does not zero it, and
+     * it moves up as .axisram grows.
      *
-     * The reserve guards nothing here: the stack is in the image window and
-     * nothing sits above the tier in this bank.  A smaller reserve gives the
-     * tier the difference.
+     * When the NPU is enabled, the boot-time allocator reserves the high-end
+     * Neural-ART window from this single SRAM tier.  The linker describes that
+     * reservation, but does not remove it from __tier_sram_start/end: Phase 3
+     * must install the runtime reservation before any general SRAM allocation.
+     * With no reservation symbol, the disabled-NPU build has a zero-sized
+     * reservation at the AXI SRAM end and keeps the complete span available.
      */
-    __tiku_tier_span_start      = __axisram_top;
-    __tiku_tier_span_limit      = ORIGIN(AXISRAM) + LENGTH(AXISRAM);
-    __tiku_tier_reserve_default = 32K;
+    __tiku_npu_reserve_size = DEFINED(__npu_reserve_size)
+                              ? __npu_reserve_size : 0;
+    __npu_reserved_end       = ORIGIN(AXISRAM) + LENGTH(AXISRAM);
+    __npu_reserved_start     = __npu_reserved_end -
+                               __tiku_npu_reserve_size;
+    __tiku_tier_span_start   = __axisram_top;
+    __tiku_tier_span_limit   = __npu_reserved_end;
+    __tiku_tier_reserve_default = 0;
     __tiku_tier_floor_default   = 0x40000;
     INCLUDE arch/common/tiku_sram_layout.ld
+
+    /* Temporary compatibility aliases for current STM32N6 consumers. */
+    __tier_npu_start = __npu_reserved_start;
+    __tier_npu_end   = __npu_reserved_end;
+
+    ASSERT((__tiku_npu_reserve_size == 0) ||
+           ((__tiku_npu_reserve_size % 32) == 0),
+           "NPU SRAM reservation must be zero or a multiple of 32 bytes")
+    ASSERT((__npu_reserved_start % 32) == 0,
+           "NPU SRAM reservation start must be 32-byte aligned")
+    ASSERT((__npu_reserved_end % 32) == 0,
+           "NPU SRAM reservation end must be 32-byte aligned")
+    ASSERT(__npu_reserved_start <= __npu_reserved_end,
+           "NPU SRAM reservation exceeds the AXI SRAM range")
+    ASSERT((__npu_reserved_end - __npu_reserved_start) ==
+           __tiku_npu_reserve_size,
+           "NPU SRAM reservation extent does not match its configured size")
+    ASSERT((__npu_reserved_start >= __tier_sram_start) &&
+           (__npu_reserved_end <= __tier_sram_end),
+           "NPU SRAM reservation is outside the SRAM tier")
+    ASSERT((__npu_reserved_start - __tier_sram_start) >= __tiku_tier_floor,
+           "SRAM outside the NPU reservation fell below TIKU_TIER_SRAM_MIN")
 
     _end = __uninit_end;
     PROVIDE(end = _end);

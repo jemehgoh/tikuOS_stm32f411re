@@ -24,6 +24,7 @@
 #include <arch/stm32n6/tiku_stm32n6_regs.h>
 #include <hal/tiku_cpu.h>
 #include <kernel/memory/tiku_mem.h>
+#include <kernel/timers/tiku_cycles.h>
 
 /* The workload walks 256 KB borrowed from the SRAM tier: larger than either
  * cache, so the miss path is always exercised, and read-write so both
@@ -55,16 +56,13 @@ static uint8_t *cache_borrow(tiku_mem_workspace_t *ws, uint32_t size) {
                        ~(uintptr_t)(CACHE_LINE - 1U));
 }
 
-/** @brief DWT cycles for one pass of the read-modify-write walk over @p buf. */
+/** @brief CPU cycles for one pass of the read-modify-write walk over @p buf. */
 static uint32_t cache_bench_pass(volatile uint32_t *buf) {
-    TIKU_REG32(STM32N6_SCB_DEMCR)  |= STM32N6_SCB_DEMCR_TRCENA;
-    TIKU_REG32(STM32N6_DWT_CTRL)   |= STM32N6_DWT_CTRL_CYCCNTENA;
-
-    uint32_t start = TIKU_REG32(STM32N6_DWT_CYCCNT);
+    tiku_cycles_t start = tiku_cycles_now();
     for (uint32_t i = 0U; i < BENCH_WORDS; i++) {
         buf[i] = buf[i] + i;
     }
-    return TIKU_REG32(STM32N6_DWT_CYCCNT) - start;
+    return tiku_cycles_delta(start, tiku_cycles_now());
 }
 
 void tiku_shell_cmd_cache(uint8_t argc, const char *argv[]) {
