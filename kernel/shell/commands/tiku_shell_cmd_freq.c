@@ -201,11 +201,14 @@ static void freq_cmd_probe_n6(void)
     SHELL_PRINTF("  NPU RAMs  %lu Hz (IC11 = PLL%u / %u)\n",
                  (unsigned long)c.npuram_hz, (unsigned)(c.ic11_sel + 1u),
                  (unsigned)c.ic11_div);
-    SHELL_PRINTF("  XSPI      %lu Hz kernel (IC3 = PLL%u / %u), XSPI1 %s, "
-                 "XSPI2 %s\n",
-                 (unsigned long)c.xspi_hz, (unsigned)(c.ic3_sel + 1u),
-                 (unsigned)c.ic3_div, c.xspi1_on_ic3 ? "on IC3" : "other",
-                 c.xspi2_on_ic3 ? "on IC3" : "other");
+    SHELL_PRINTF("  XSPI1     %lu Hz kernel, on %s (IC4 = PLL%u / %u)\n",
+                 (unsigned long)c.xspi1_hz,
+                 c.xspi1_on_ic4 ? "IC4" : (c.xspi1_on_ic3 ? "IC3" : "other"),
+                 (unsigned)(c.ic4_sel + 1u), (unsigned)c.ic4_div);
+    SHELL_PRINTF("  XSPI2     %lu Hz kernel, on %s (IC3 = PLL%u / %u)\n",
+                 c.xspi2_on_ic3 ? (unsigned long)c.xspi_hz : 0UL,
+                 c.xspi2_on_ic3 ? "IC3" : "other",
+                 (unsigned)(c.ic3_sel + 1u), (unsigned)c.ic3_div);
 }
 #endif /* PLATFORM_STM32N6 */
 
@@ -324,8 +327,9 @@ tiku_shell_cmd_freq(uint8_t argc, const char *argv[])
         SHELL_PRINTF("Usage: freq [<mhz>|probe]\n");
 #if defined(PLATFORM_STM32N6)
         SHELL_PRINTF("  no arg: show the core clock; probe: the clock tree;\n");
-        SHELL_PRINTF("  <mhz>: 64 (HSI), any exact divisor of 1200 up to 600, "
-                     "or 800 (overdrive).\n");
+        SHELL_PRINTF("  <mhz>: 64 (HSI) or an exact divisor of 1200 from 100 "
+                     "to 600, changed on the fly;\n  800 (overdrive) needs "
+                     "the PSRAM down.  The change lasts until reset.\n");
 #elif defined(PLATFORM_RA8P1)
         SHELL_PRINTF("  no arg: show the core clock;\n");
         SHELL_PRINTF("  <mhz>: 240 (boot default), 480 or 1000.\n");
@@ -356,13 +360,32 @@ tiku_shell_cmd_freq(uint8_t argc, const char *argv[])
     }
 #else
 #if defined(PLATFORM_STM32N6)
-    if (tiku_cpu_freq_stm32n6_blocked()) {
-        SHELL_PRINTF("freq: busy, an NPU inference is running; try again "
-                     "when it finishes\n");
-        return;
+    /* The core rate alone (IC1) changes with the PSRAM up.  A rate that needs
+     * PLL1 (800 MHz) takes the full path, which the PSRAM forbids. */
+    {
+        int rc = tiku_cpu_stm32n6_set_core_hz(req * 1000000UL);
+        if (rc == TIKU_STM32N6_FREQ_BUSY) {
+            SHELL_PRINTF("freq: refused, an NPU inference is running\n");
+            return;
+        }
+        if (rc == TIKU_STM32N6_FREQ_IO) {
+            SHELL_PRINTF("freq: the core did not park on HSI; clock "
+                         "source unknown\n");
+            return;
+        }
+        if (rc == TIKU_STM32N6_FREQ_INVAL) {
+            if (tiku_cpu_freq_stm32n6_supported((unsigned int)req) &&
+                tiku_cpu_freq_stm32n6_blocked()) {
+                SHELL_PRINTF("freq: %lu MHz needs a PLL1 change, which the "
+                             "running NOR window or PSRAM forbids\n", req);
+                return;
+            }
+            tiku_cpu_freq_init((unsigned int)req);
+        }
     }
-#endif
+#else
     tiku_cpu_freq_init((unsigned int)req);
+#endif
 #endif
     now = TIKU_HZ_TO_MHZ(tiku_cpu_mclk_hz());
     if (now == req) {

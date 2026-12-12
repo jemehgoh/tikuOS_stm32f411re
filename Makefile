@@ -1322,6 +1322,23 @@ else
 TIKU_STM32N6_NPU_CLK_800 ?= 0
 endif
 CFLAGS += -DTIKU_STM32N6_NPU_CLK_800=$(TIKU_STM32N6_NPU_CLK_800)
+# TIKU_STM32N6_CPU_MHZ is the core rate boot sets (IC1 = PLL1 1200 MHz / n), and
+# the rate the pre-measurement delay loops assume.  Only IC1 moves: the system
+# bus, NPU, NPU RAMs, PSRAM and NOR keep their clocks.  600 is ST's nominal
+# voltage rate and needs no rail change; 800 needs the overdrive rail and is not
+# offered here.  Default 150 until the 600 MHz test matrix passes (see
+# cpu_clock_plan.md).  A rate saved by the shell's freq command overrides it.
+TIKU_STM32N6_CPU_MHZ ?= 150
+ifeq ($(filter 100 120 150 200 240 300 400 600,$(TIKU_STM32N6_CPU_MHZ)),)
+$(error TIKU_STM32N6_CPU_MHZ=$(TIKU_STM32N6_CPU_MHZ) is not one of 100 120 150 200 240 300 400 600 (divisors of PLL1's 1200 MHz, at most 600))
+endif
+CFLAGS += -DMAIN_CPU_FREQ=$(TIKU_STM32N6_CPU_MHZ)
+CFLAGS += -DTIKU_STM32N6_CPU_HZ=$(TIKU_STM32N6_CPU_MHZ)000000UL
+# TIKU_HSPI_CLOCK_MHZ is the PSRAM (XSPI1) interface clock: 200 from its own
+# divider IC4, ST's rate for the part, or 50 for the old bus rate.  The NOR on
+# XSPI2 stays at 50 MHz on IC3 either way.  Only the PSRAM driver reads it.
+TIKU_HSPI_CLOCK_MHZ ?= 200
+CFLAGS += -DTIKU_HSPI_CLOCK_MHZ=$(TIKU_HSPI_CLOCK_MHZ)
 
 else ifeq ($(TIKU_PLATFORM),ra8p1)
 

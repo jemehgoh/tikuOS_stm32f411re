@@ -34,8 +34,10 @@
 /**
  * @brief Core rate the delay loops assume until the spin rate is measured.
  *
- * 150 MHz is the boot ROM's hand-over rate (PLL1 1200 MHz over an IC1 divider
- * of 8) and the default MAIN_CPU_FREQ, which boot sets again.
+ * Boot sets MAIN_CPU_FREQ in tiku_cpu_freq_init(), the first thing it does,
+ * before any delay that matters, so this follows it: the Makefile passes both
+ * from TIKU_STM32N6_CPU_MHZ (default 150, the boot ROM's hand-over rate with
+ * PLL1 1200 MHz over an IC1 divider of 8).
  */
 #ifndef TIKU_STM32N6_CPU_HZ
 #define TIKU_STM32N6_CPU_HZ     150000000UL
@@ -136,13 +138,18 @@ typedef struct {
     uint16_t      ic6_div;
     uint16_t      ic11_div;
     uint8_t       xspi1_on_ic3; /**< XSPI1 kernel clock is IC3 */
+    uint8_t       xspi1_on_ic4; /**< XSPI1 kernel clock is IC4 */
     uint8_t       xspi2_on_ic3; /**< XSPI2 kernel clock is IC3 */
+    uint8_t       ic4_sel;      /**< IC4, XSPI1's own kernel clock (PSRAM) */
+    uint16_t      ic4_div;
     uint8_t       npu_clk_fault;/**< knob on, but PLL2 did not lock */
     unsigned long npu_hz;       /**< NPU clock (IC6), 0 if its PLL is down */
     unsigned long npuram_hz;    /**< NPU RAM clock (IC11), same rule */
-    unsigned long xspi_hz;      /**< IC3, the XSPI kernel clock; the bus runs
+    unsigned long xspi_hz;      /**< IC3, the NOR's kernel clock; the bus runs
                                      at this divided by the XSPI prescaler,
                                      which the probe does not read */
+    unsigned long xspi1_hz;     /**< XSPI1's kernel clock (IC4 or IC3), the
+                                     PSRAM's; 0 if neither feeds it */
 } tiku_stm32n6_clock_t;
 
 /**
@@ -163,19 +170,27 @@ void tiku_cpu_stm32n6_clock_probe(tiku_stm32n6_clock_t *out);
  *       when PLL1 does not lock, the core and buses stay on HSI.
  * @note Makes no change while tiku_cpu_freq_stm32n6_blocked() is 1: the change
  *       parks the buses on HSI and stops PLL1, which feeds the NOR clock
- *       (IC3), and the NPU's weights and an XIP model's code are read
- *       through that window during an inference.  Boot runs before any
- *       inference, so it is never refused.
+ *       (IC3) and the PSRAM clock (IC4).  The NPU's weights and an XIP
+ *       model's code are read through the NOR window during an inference.
+ *       Boot runs before any inference and before the PSRAM is up, so it is
+ *       never refused.
  */
 void tiku_cpu_freq_stm32n6_init(unsigned int mhz);
 
 /**
- * @brief Report whether a clock change would hit a running NPU inference.
+ * @brief Report whether a clock change would pull a clock out from under a
+ *        user of PLL1.
  *
  * True while the NOR window is held, which tiku_npu_run() does from the
- * submission to its completion (or abort).  Thread context only.
+ * submission to its completion (or abort), and once the PSRAM driver is up:
+ * XSPI1 and XSPI2 take their kernel clocks from PLL1, the PSRAM at 200 MHz
+ * recalibrates its delay line only when its prescaler is written, and the
+ * frame buffers, the NPU's working RAM and the allocator's PSRAM tier live
+ * behind it.  This guards tiku_cpu_freq_stm32n6_init(), which reconfigures
+ * PLL1.  A change of the core rate alone does not need it: use
+ * tiku_cpu_stm32n6_set_core_hz().  Thread context only.
  *
- * @return 1 while an inference is in flight, 0 otherwise
+ * @return 1 while a clock change would be refused, 0 otherwise
  */
 int tiku_cpu_freq_stm32n6_blocked(void);
 
@@ -211,5 +226,30 @@ int tiku_cpu_stm32n6_boot_rate_supported(unsigned long hz);
  *       @p hz.
  */
 void tiku_cpu_stm32n6_boot_divide(unsigned long hz);
+
+/** @name tiku_cpu_stm32n6_set_core_hz() results */
+/**@{*/
+#define TIKU_STM32N6_FREQ_BUSY   (-1)   /**< the NOR window is held */
+#define TIKU_STM32N6_FREQ_INVAL  (-2)   /**< a rate IC1 alone cannot make */
+#define TIKU_STM32N6_FREQ_IO     (-3)   /**< the core would not park on HSI */
+/**@}*/
+
+/**
+ * @brief Set the core rate at run time by changing IC1 alone.
+ *
+ * Works with the PSRAM up: PLL1, IC2 to IC4, PLL2, the NPU clocks and the core
+ * voltage do not change, and the core spends a few microseconds on HSI with
+ * interrupts masked.  Accepts 64 MHz (the core on HSI) and the rates
+ * tiku_cpu_stm32n6_boot_rate_supported() accepts.  The measured rate is
+ * recalibrated on the next read.  The change lasts until reset; the boot rate
+ * is the saved preference or MAIN_CPU_FREQ.  Thread context only.
+ *
+ * @param hz  Core rate in Hz
+ * @return 0 on success; TIKU_STM32N6_FREQ_INVAL for an unsupported rate;
+ *         TIKU_STM32N6_FREQ_BUSY while the NOR window is held (an inference
+ *         is running); TIKU_STM32N6_FREQ_IO if the core did not park on HSI
+ *         (the clock source is then unknown)
+ */
+int tiku_cpu_stm32n6_set_core_hz(unsigned long hz);
 
 #endif /* TIKU_STM32N6_CPU_FREQ_BOOT_ARCH_H_ */

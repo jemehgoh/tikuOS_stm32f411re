@@ -21,6 +21,9 @@
 #include "tiku_cycles_arch.h"
 #include "tiku_debug_arch.h"
 #include "tiku_gpio_arch.h"
+#if (TIKU_DRV_HSPI_ENABLE + 0)
+#include "tiku_hspi_arch.h"
+#endif
 #include "tiku_ospi_arch.h"
 #include "tiku_timer_arch.h"
 #include "tiku_stm32n6_regs.h"
@@ -386,6 +389,11 @@ int tiku_cpu_freq_stm32n6_supported(unsigned int mhz) {
 }
 
 int tiku_cpu_freq_stm32n6_blocked(void) {
+#if (TIKU_DRV_HSPI_ENABLE + 0)
+    if (tiku_hspi_ready()) {
+        return 1;
+    }
+#endif
     return tiku_ospi_window_held();
 }
 
@@ -494,32 +502,75 @@ int tiku_cpu_stm32n6_boot_rate_supported(unsigned long hz) {
         && boot_pll % hz == 0 && boot_pll / hz <= 256UL;
 }
 
-void tiku_cpu_stm32n6_boot_divide(unsigned long hz) {
-    tiku_stm32n6_clock_t p;
+/**
+ * @brief Move the core to @p hz by rewriting IC1 alone.
+ *
+ * Parks the core on HSI, sets the IC1 divider (@p hz of 64 MHz leaves it on
+ * HSI), and switches back.  PLL1, the bus clocks, the XSPI clocks and the core
+ * voltage do not change.  The cached rates are cleared either way.
+ *
+ * @return 0 on success, TIKU_STM32N6_FREQ_IO when the park did not take
+ */
+static int clk_core_divide(unsigned long hz, const tiku_stm32n6_clock_t *p) {
     unsigned long div;
-    if (!tiku_cpu_stm32n6_boot_rate_supported(hz)) return;
-    tiku_cpu_stm32n6_clock_probe(&p);
-    /* Runs after the NOR mirror is restored, with the XSPI window still
-     * mapped: only the core is parked on HSI, and PLL1 and the buses do not
-     * change. */
     clk_select_source(STM32N6_CLKSRC_HSI, 0);
+    stm32n6_measured_hz = 0UL;
+    stm32n6_spin_per_ms = 0UL;
     if (((TIKU_REG32(STM32N6_RCC_CFGR1) >> STM32N6_CFGR1_CPUSWS_POS) & 3UL)
         != STM32N6_CLKSRC_HSI) {
-        /* The park did not take and the core's source is unknown: the
-         * cached rates are cleared and IC1 is left alone. */
-        stm32n6_measured_hz = 0UL;
-        stm32n6_spin_per_ms = 0UL;
-        return;
+        /* The park did not take and the core's source is unknown: IC1 is
+         * left alone. */
+        return TIKU_STM32N6_FREQ_IO;
     }
-    div = (hz != 0UL) ? p.pll1_hz / hz : 0UL;
+    if (hz == STM32N6_HSI_HZ) {
+        return 0;                       /* stay on HSI; the rates read 0 */
+    }
+    div = (hz != 0UL) ? p->pll1_hz / hz : 0UL;
     /* IC1 holds dividers 1 to 256; any other value leaves IC1 as it is. */
     if (div >= 1UL && div <= 256UL) {
         TIKU_REG32(STM32N6_RCC_DIVENR) &= ~1UL;
         clk_set_ic(1U, (unsigned int)div);
     }
     clk_select_source(STM32N6_CLKSRC_IC, 0);
-    stm32n6_measured_hz = 0UL;
+    stm32n6_measured_hz = 0UL;          /* measure again at the new rate */
     stm32n6_spin_per_ms = 0UL;
+    return 0;
+}
+
+void tiku_cpu_stm32n6_boot_divide(unsigned long hz) {
+    tiku_stm32n6_clock_t p;
+    if (!tiku_cpu_stm32n6_boot_rate_supported(hz)) return;
+    tiku_cpu_stm32n6_clock_probe(&p);
+    /* Runs after the NOR mirror is restored, with the XSPI window still
+     * mapped: only the core is parked on HSI, and PLL1 and the buses do not
+     * change. */
+    (void)clk_core_divide(hz, &p);
+}
+
+int tiku_cpu_stm32n6_set_core_hz(unsigned long hz) {
+    tiku_stm32n6_clock_t p;
+    uint32_t primask;
+    int rc;
+
+    if (hz != STM32N6_HSI_HZ && !tiku_cpu_stm32n6_boot_rate_supported(hz)) {
+        return TIKU_STM32N6_FREQ_INVAL;
+    }
+    tiku_cpu_stm32n6_clock_probe(&p);
+    if (hz != STM32N6_HSI_HZ && !p.pll1_ready) {
+        return TIKU_STM32N6_FREQ_INVAL;
+    }
+
+    /* Masked, so the microseconds the core spends on HSI are not stretched by
+     * an ISR, and so no inference can take the NOR window between the check
+     * and the switch (tiku_npu_run() holds it from thread context). */
+    __asm__ volatile ("mrs %0, primask\n\tcpsid i" : "=r" (primask) : : "memory");
+    if (tiku_ospi_window_held()) {
+        rc = TIKU_STM32N6_FREQ_BUSY;
+    } else {
+        rc = clk_core_divide(hz, &p);
+    }
+    __asm__ volatile ("msr primask, %0" : : "r" (primask) : "memory");
+    return rc;
 }
 
 /**
@@ -617,12 +668,18 @@ void tiku_cpu_stm32n6_clock_probe(tiku_stm32n6_clock_t *out) {
     out->pll2_p2    = (uint8_t)((q3 >> STM32N6_PLL2_PDIV2_POS) & 7UL);
     out->pll2_hz    = clk_pll_out_hz(2U);
 
+    unsigned long hz4;
+
     clk_read_ic(3U,  &out->ic3_sel,  &out->ic3_div,  &hz3);
+    clk_read_ic(4U,  &out->ic4_sel,  &out->ic4_div,  &hz4);
     clk_read_ic(6U,  &out->ic6_sel,  &out->ic6_div,  &out->npu_hz);
     clk_read_ic(11U, &out->ic11_sel, &out->ic11_div, &out->npuram_hz);
     out->xspi_hz = hz3;
     out->xspi1_on_ic3 = ((ccipr6 & STM32N6_CCIPR6_XSPI1SEL_MSK) ==
                          STM32N6_CCIPR6_XSPI1SEL_IC3) ? 1U : 0U;
+    out->xspi1_on_ic4 = ((ccipr6 & STM32N6_CCIPR6_XSPI1SEL_MSK) ==
+                         STM32N6_CCIPR6_XSPI1SEL_IC4) ? 1U : 0U;
+    out->xspi1_hz = out->xspi1_on_ic4 ? hz4 : (out->xspi1_on_ic3 ? hz3 : 0UL);
     out->xspi2_on_ic3 = ((ccipr6 & STM32N6_CCIPR6_XSPI2SEL_MSK) ==
                          STM32N6_CCIPR6_XSPI2SEL_IC3) ? 1U : 0U;
     out->npu_clk_fault = npu_clk_fault;
