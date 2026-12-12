@@ -187,6 +187,25 @@ static void freq_cmd_probe_n6(void)
                  c.vos_high ? "overdrive rail" : "nominal");
     SHELL_PRINTF("  CPU       %lu Hz from the tree, %lu Hz measured\n",
                  (unsigned long)c.cpu_hz, tiku_cpu_mclk_hz());
+    SHELL_PRINTF("  PLL2      %s%s src %s  M %u  N %u  frac %lu  P %u/%u"
+                 "  out %lu Hz\n",
+                 c.pll2_on ? "on" : "off", c.pll2_ready ? ", locked" : "",
+                 freq_n6_src(c.pll2_src), (unsigned)c.pll2_m,
+                 (unsigned)c.pll2_n, (unsigned long)c.pll2_frac,
+                 (unsigned)c.pll2_p1, (unsigned)c.pll2_p2,
+                 (unsigned long)c.pll2_hz);
+    SHELL_PRINTF("  NPU       %lu Hz (IC6 = PLL%u / %u)%s\n",
+                 (unsigned long)c.npu_hz, (unsigned)(c.ic6_sel + 1u),
+                 (unsigned)c.ic6_div,
+                 c.npu_clk_fault ? "  PLL2 did not lock, fell back to PLL1" : "");
+    SHELL_PRINTF("  NPU RAMs  %lu Hz (IC11 = PLL%u / %u)\n",
+                 (unsigned long)c.npuram_hz, (unsigned)(c.ic11_sel + 1u),
+                 (unsigned)c.ic11_div);
+    SHELL_PRINTF("  XSPI      %lu Hz kernel (IC3 = PLL%u / %u), XSPI1 %s, "
+                 "XSPI2 %s\n",
+                 (unsigned long)c.xspi_hz, (unsigned)(c.ic3_sel + 1u),
+                 (unsigned)c.ic3_div, c.xspi1_on_ic3 ? "on IC3" : "other",
+                 c.xspi2_on_ic3 ? "on IC3" : "other");
 }
 #endif /* PLATFORM_STM32N6 */
 
@@ -336,6 +355,13 @@ tiku_shell_cmd_freq(uint8_t argc, const char *argv[])
         tiku_cpu_msp430_boot_divide(req * 1000000UL);
     }
 #else
+#if defined(PLATFORM_STM32N6)
+    if (tiku_cpu_freq_stm32n6_blocked()) {
+        SHELL_PRINTF("freq: busy, an NPU inference is running; try again "
+                     "when it finishes\n");
+        return;
+    }
+#endif
     tiku_cpu_freq_init((unsigned int)req);
 #endif
     now = TIKU_HZ_TO_MHZ(tiku_cpu_mclk_hz());

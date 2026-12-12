@@ -7,14 +7,29 @@
  *
  * tiku_cpu_freq_boot_arch.h - STM32N6 clock tree: state, measurement, control.
  *
- * PLL1 feeds IC1 for the core and IC2/IC6/IC11 for the buses, so the core
- * rate changes on its own while the buses stay at ST's rates.
+ * PLL1 feeds IC1 for the core and IC2 for the system bus, so the core rate
+ * changes on its own while the bus stays at ST's rate.  IC6 (the NPU) and
+ * IC11 (the NPU RAMs) come from PLL2 at 800 MHz with
+ * TIKU_STM32N6_NPU_CLK_800, from PLL1 otherwise.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef TIKU_STM32N6_CPU_FREQ_BOOT_ARCH_H_
 #define TIKU_STM32N6_CPU_FREQ_BOOT_ARCH_H_
+
+/**
+ * @brief 1 runs the NPU (IC6) and the NPU RAMs (IC11) at ST's nominal-voltage
+ *        800 MHz from PLL2; 0 divides both from PLL1 (300 and 400 MHz).
+ *
+ * The Makefile defaults it to 1 for a build with the NPU and 0 without.  PLL2
+ * runs from HSI, divided by 2 and multiplied by 25, and is started on every
+ * clock configuration, once.  If it does not lock, IC6 and IC11 fall back to
+ * the PLL1 dividers and tiku_stm32n6_clock_t.npu_clk_fault reads 1.
+ */
+#ifndef TIKU_STM32N6_NPU_CLK_800
+#define TIKU_STM32N6_NPU_CLK_800 0
+#endif
 
 /**
  * @brief Core rate the delay loops assume until the spin rate is measured.
@@ -98,6 +113,36 @@ typedef struct {
     unsigned long pll1_hz;      /**< PLL1 output, computed */
     unsigned long cpu_hz;       /**< CPU rate implied by the tree, computed */
     unsigned long ahb_div;      /**< AHB prescaler, as a divisor */
+
+    /* PLL2, which supplies the NPU and its RAMs when the knob
+     * TIKU_STM32N6_NPU_CLK_800 is on. */
+    uint8_t       pll2_on;      /**< PLL2 enabled */
+    uint8_t       pll2_ready;   /**< PLL2 locked */
+    uint8_t       pll2_src;     /**< PLL2SEL: 0 HSI, 1 MSI, 2 HSE */
+    uint8_t       pll2_p1;      /**< PLL2 post-divider 1 */
+    uint8_t       pll2_p2;      /**< PLL2 post-divider 2 */
+    uint16_t      pll2_m;       /**< PLL2 reference pre-divider */
+    uint16_t      pll2_n;       /**< PLL2 multiplier */
+    uint32_t      pll2_frac;    /**< PLL2 fractional multiplier */
+    unsigned long pll2_hz;      /**< PLL2 output; 0 when not locked */
+
+    /* The dividers behind the system buses, the NPU and the external
+     * memories.  *_sel is the feeding PLL minus one (0 PLL1 .. 3 PLL4) and
+     * *_div the division factor. */
+    uint8_t       ic3_sel;      /**< IC3, the XSPI1/XSPI2 kernel clock */
+    uint8_t       ic6_sel;      /**< IC6, the NPU */
+    uint8_t       ic11_sel;     /**< IC11, AXISRAM3-6 (the NPU RAMs) */
+    uint16_t      ic3_div;
+    uint16_t      ic6_div;
+    uint16_t      ic11_div;
+    uint8_t       xspi1_on_ic3; /**< XSPI1 kernel clock is IC3 */
+    uint8_t       xspi2_on_ic3; /**< XSPI2 kernel clock is IC3 */
+    uint8_t       npu_clk_fault;/**< knob on, but PLL2 did not lock */
+    unsigned long npu_hz;       /**< NPU clock (IC6), 0 if its PLL is down */
+    unsigned long npuram_hz;    /**< NPU RAM clock (IC11), same rule */
+    unsigned long xspi_hz;      /**< IC3, the XSPI kernel clock; the bus runs
+                                     at this divided by the XSPI prescaler,
+                                     which the probe does not read */
 } tiku_stm32n6_clock_t;
 
 /**
@@ -116,8 +161,23 @@ void tiku_cpu_stm32n6_clock_probe(tiku_stm32n6_clock_t *out);
  * @param mhz  Requested core frequency in MHz
  * @note Makes no change for an unsupported rate or when HSI does not start;
  *       when PLL1 does not lock, the core and buses stay on HSI.
+ * @note Makes no change while tiku_cpu_freq_stm32n6_blocked() is 1: the change
+ *       parks the buses on HSI and stops PLL1, which feeds the NOR clock
+ *       (IC3), and the NPU's weights and an XIP model's code are read
+ *       through that window during an inference.  Boot runs before any
+ *       inference, so it is never refused.
  */
 void tiku_cpu_freq_stm32n6_init(unsigned int mhz);
+
+/**
+ * @brief Report whether a clock change would hit a running NPU inference.
+ *
+ * True while the NOR window is held, which tiku_npu_run() does from the
+ * submission to its completion (or abort).  Thread context only.
+ *
+ * @return 1 while an inference is in flight, 0 otherwise
+ */
+int tiku_cpu_freq_stm32n6_blocked(void);
 
 /**
  * @brief Report whether a frequency is one this port can select.

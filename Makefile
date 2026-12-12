@@ -1310,6 +1310,18 @@ endif
 ifeq ($(TIKU_NPU_ENABLE)$(TIKU_DRV_HSPI_ENABLE)$(TIKU_NPU_EXEC_PSRAM)$(TIKU_NPU_LOAD_XIP),1110)
 $(error TIKU_NPU_LOAD_XIP=0 (COPY mode) needs executable working RAM, but the PSRAM NPU slot is execute-never; build with TIKU_NPU_EXEC_PSRAM=0 for COPY in SRAM)
 endif
+# TIKU_STM32N6_NPU_CLK_800=1 runs the NPU (IC6) and the NPU RAMs (IC11) at
+# ST's nominal-voltage 800 MHz from PLL2, which is HSI / 2 x 25 and independent
+# of PLL1, so the core and XSPI rates are unchanged.  0 divides both from PLL1
+# as before (300 and 400 MHz).  If PLL2 does not lock the build falls back to
+# the PLL1 dividers.  Default: on with the NPU, off without it (then AXISRAM3-6
+# is general SRAM and its clock stays as it was).  See npu_clock_plan.md.
+ifeq ($(TIKU_NPU_ENABLE),1)
+TIKU_STM32N6_NPU_CLK_800 ?= 1
+else
+TIKU_STM32N6_NPU_CLK_800 ?= 0
+endif
+CFLAGS += -DTIKU_STM32N6_NPU_CLK_800=$(TIKU_STM32N6_NPU_CLK_800)
 
 else ifeq ($(TIKU_PLATFORM),ra8p1)
 
