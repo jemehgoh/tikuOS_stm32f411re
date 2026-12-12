@@ -21,6 +21,11 @@
 
 struct tiku_nvm_backend;
 
+/** A write() result: the medium is busy for now (on the STM32N6, the NOR
+ *  window is held during an NPU inference).  Nothing was written; the
+ *  caller may retry later. */
+#define TIKU_NVM_WRITE_BUSY  (-2)
+
 /**
  * @brief Program @p len bytes at byte offset @p off within the region.
  *
@@ -29,7 +34,8 @@ struct tiku_nvm_backend;
  * @note The caller holds the platform's NVM write window
  *       (tiku_mpu_unlock_nvm()/lock_nvm()) where the region needs one; a
  *       backend may rely on the window being open.
- * @return 0 on success, negative on failure.
+ * @return 0 on success, TIKU_NVM_WRITE_BUSY when the medium is busy and
+ *         nothing was written, other negative values on failure.
  */
 typedef int (*tiku_nvm_write_fn)(struct tiku_nvm_backend *be,
                                  size_t off, const void *src, size_t len);

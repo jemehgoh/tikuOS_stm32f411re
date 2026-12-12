@@ -17,6 +17,29 @@ OSPI_MMAP_BASE = 0x70000000
 OSPI_SIZE_BYTES = 0x04000000
 RUNTIME_RAM_BASE = 0x34000000
 RUNTIME_RAM_BYTES = 0x003C0000
+# ST reloc address classes (ll_aton_reloc_network.c, AI_RELOC_*_BASE).
+RELOC_CLASS_MASK = 0xF0000000
+RELOC_FLASH_CLASS = 0x20000000
+RELOC_RAM_CLASS = 0x40000000
+LOAD_MODES = ("xip", "copy")
+
+
+def round8(value: int) -> int:
+    """AI_RELOC_ROUND_UP: round up to 8 bytes."""
+    return (value + 7) & ~7
+
+
+def exec_ram_sizes(image: bytes) -> tuple[int, int]:
+    """Working RAM the installer asks for: (XIP, COPY), in bytes.
+
+    Mirrors _npu_reloc_requested_ram_size(): XIP needs the data, GOT and .bss
+    (up to bss_end, header word 6); COPY adds the header, text and read-only
+    data (up to data_data, word 4).
+    """
+    mask = 0x0FFFFFFF
+    words = struct.unpack_from("<26I", image, 0)
+    xip = round8(words[6] & mask)
+    return xip, xip + round8(words[4] & mask)
 
 
 def crc32(data: bytes) -> int:
@@ -36,7 +59,11 @@ def crc32(data: bytes) -> int:
 
 
 def validate_pool_targets(image: bytes) -> None:
-    """Reject absolute COPY pools aimed at the read-only OSPI window."""
+    """Reject absolute COPY pools aimed at the read-only OSPI window.
+
+    "COPY pool" is LL-ATON memory-pool type 2 (filled from the image at
+    init), unrelated to the XIP/COPY load mode.
+    """
     mask = 0x0FFFFFFF
     words = struct.unpack_from("<26I", image, 0)
     data_data = words[4] & mask
@@ -79,7 +106,10 @@ def validate_pool_targets(image: bytes) -> None:
     raise ValueError("ST memory-pool descriptor table is unterminated")
 
 
-def validate(image: bytes) -> dict[str, int]:
+def validate(image: bytes, mode: str = "xip") -> dict[str, int]:
+    """Check the image can be installed in load mode `mode` (xip or copy)."""
+    if mode not in LOAD_MODES:
+        raise ValueError(f"load mode must be one of {LOAD_MODES}")
     if len(image) < HEADER_BYTES:
         raise ValueError("network_rel.bin is shorter than the ST reloc header")
     if len(image) > OSPI_MODEL_BYTES:
@@ -102,19 +132,32 @@ def validate(image: bytes) -> dict[str, int]:
         raise ValueError("ST relocation section has invalid geometry")
     for at in range(rel_start, rel_end, 4):
         site = struct.unpack_from("<I", image, at)[0]
-        if (site & 0xF0000000) not in (0x20000000, 0x40000000):
+        site_class = site & RELOC_CLASS_MASK
+        if site_class not in (RELOC_FLASH_CLASS, RELOC_RAM_CLASS):
             raise ValueError(f"ST relocation site at 0x{at:x} has invalid address class")
         if (site & mask) > len(image) - 4:
             raise ValueError(f"ST relocation site at 0x{at:x} exceeds input length")
+        if mode == "xip" and site_class == RELOC_FLASH_CLASS:
+            # _ai_reloc_ram_update() patches a read-only section only once it
+            # has been copied to RAM, which XIP does not do.
+            raise ValueError(
+                f"ST relocation site at 0x{at:x} patches read-only offset "
+                f"0x{site & mask:x}; an XIP install would fail "
+                "(AI_RELOC_RT_ERR_NOT_SUPPORTED). Package with --mode copy and "
+                "build with TIKU_NPU_LOAD_XIP=0 TIKU_NPU_EXEC_PSRAM=0")
     if ((flags >> 28) & 0xF, (flags >> 24) & 0xF) != (8, 0):
         raise ValueError("network_rel.bin was built for an incompatible reloc runtime")
     if not flags & (1 << 21):
         raise ValueError("network_rel.bin lacks LL_ATON_EB_DBG_INFO metadata")
     if not flags & (1 << 22):
         raise ValueError("network_rel.bin is not an asynchronous LL-ATON model")
+    exec_xip, exec_copy = exec_ram_sizes(image)
+    if exec_xip == 0:
+        raise ValueError("ST header reports no working RAM (bss_end is 0)")
     validate_pool_targets(image)
     return {"bytes": len(image), "crc32": crc32(image), "flags": flags,
-            "params_offset": params_offset}
+            "params_offset": params_offset, "exec_ram_xip": exec_xip,
+            "exec_ram_copy": exec_copy}
 
 
 def c_array(image: bytes, symbol: str) -> str:
@@ -157,9 +200,13 @@ def main() -> int:
                         default=pathlib.Path("arch/stm32n6/tiku_n6_model_manifest.h"),
                         help="write the generated firmware manifest header")
     parser.add_argument("--symbol", default="tiku_npu_network_rel")
+    parser.add_argument("--mode", choices=LOAD_MODES, default="xip",
+                        help="load mode the firmware installs in "
+                             "(TIKU_NPU_LOAD_XIP); xip also rejects relocations "
+                             "into read-only sections")
     args = parser.parse_args()
     image = args.input.read_bytes()
-    metadata = validate(image)
+    metadata = validate(image, args.mode)
     name = args.name or args.input.name
     if (pathlib.PurePosixPath(name).name != name or "/" in name or
             "\\" in name or '"' in name or "\0" in name or
@@ -174,7 +221,7 @@ def main() -> int:
     raw_destination.parent.mkdir(parents=True, exist_ok=True)
     raw_destination.write_bytes(image)
     manifest = dict(metadata, runtime=RUNTIME_VERSION, model=name,
-                    namespace="/data/npu/", mode="COPY", split=False,
+                    namespace="/data/npu/", mode=args.mode.upper(), split=False,
                     storage="raw-slot", file_params_ptr=None,
                     slot_offset=args.slot_offset,
                     mapped_address=OSPI_MMAP_BASE + args.slot_offset,
@@ -189,7 +236,9 @@ def main() -> int:
     if args.c_array:
         args.c_array.parent.mkdir(parents=True, exist_ok=True)
         args.c_array.write_text(c_array(image, args.symbol), encoding="utf-8")
-    print(f"{args.input} -> raw image {raw_destination}")
+    exec_bytes = metadata["exec_ram_" + args.mode]
+    print(f"{args.input} -> raw image {raw_destination} "
+          f"({args.mode.upper()}, working RAM {exec_bytes} B)")
     return 0
 
 

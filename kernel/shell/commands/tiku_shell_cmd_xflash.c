@@ -37,6 +37,7 @@ static const char *xflash_err(tiku_ospi_err_t e)
     case TIKU_OSPI_ERR_TIMEOUT:  return "timeout";
     case TIKU_OSPI_ERR_ID:       return "wrong identity";
     case TIKU_OSPI_ERR_PROGRAM:  return "program failed";
+    case TIKU_OSPI_ERR_BUSY:     return "window held (NPU inference running)";
     default:                     return "not initialised";
     }
 }
@@ -239,10 +240,29 @@ static void xflash_write(uint32_t addr, uint32_t len)
                  (back == sum) ? "(matches)" : "(MISMATCH)");
 }
 
+static void xflash_dispatch(uint8_t argc, const char *argv[]);
+
 void tiku_shell_cmd_xflash(uint8_t argc, const char *argv[])
+{
+    xflash_dispatch(argc, argv);
+    /* Indirect commands leave the window down.  Map it again, as the other
+     * NOR writers do: an XIP model's code and the NVM region are read
+     * through it. */
+    if (tiku_ospi_ready()) {
+        (void)tiku_ospi_mmap_enable();
+    }
+}
+
+static void xflash_dispatch(uint8_t argc, const char *argv[])
 {
     if (!tiku_ospi_ready()) {
         SHELL_PRINTF("xflash: OSPI not initialised\n");
+        return;
+    }
+    /* Every subcommand issues indirect commands, which would take the window
+     * down under an inference; the driver refuses them anyway, but say why. */
+    if (tiku_ospi_window_held()) {
+        SHELL_PRINTF("xflash: NOR busy (NPU inference running), try again\n");
         return;
     }
     if (argc < 2 || strcmp(argv[1], "id") == 0) {

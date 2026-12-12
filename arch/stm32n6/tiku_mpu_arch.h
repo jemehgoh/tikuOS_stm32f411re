@@ -25,6 +25,9 @@
 /* Region numbers, allocated here so drivers cannot collide. */
 #define TIKU_MPU_REGION_HSPI        0U
 #define TIKU_MPU_REGION_HSPI_GUARD  1U  /**< XSPI1 aperture past the PSRAM */
+#define TIKU_MPU_REGION_HSPI_NPU    2U  /**< NPU working-RAM slot at the top
+                                             of the PSRAM (TIKU_NPU_EXEC_PSRAM),
+                                             data only, execute-never */
 
 /* Memory attributes, as MAIR0 indices.  MAIR0 is a fixed table written by
  * tiku_stm32n6_mpu_region_set(). */

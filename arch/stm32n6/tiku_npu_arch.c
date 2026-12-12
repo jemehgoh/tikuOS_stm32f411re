@@ -23,6 +23,7 @@
 #include "tiku_npu_llaton.h"
 #include "tiku_npu_mem.h"
 #include "tiku_sram_arch.h"
+#include "tiku_cpu_common.h"
 #include "tiku_stm32n6_regs.h"
 
 /* Keep the non-secure NPU alias selection local to this board backend. The
@@ -58,6 +59,12 @@ static void npu_cacheaxi_enable(void)
     TIKU_REG32(TIKU_STM32N6_NPU_RCC_NS_AHB5RSTR) &=
         ~STM32N6_RCC_AHB5RSTR_CACHEAXI;
     __asm__ volatile ("dsb\n\tisb" ::: "memory");
+    /* The clock enable and the reset release reach CACHEAXI over the slower
+     * AHB; a core at 600 MHz would otherwise write CR1 before they land and
+     * take a bus fault.  Read both back, then give the block a microsecond. */
+    (void)TIKU_REG32(TIKU_STM32N6_NPU_RCC_NS_AHB5ENR);
+    (void)TIKU_REG32(TIKU_STM32N6_NPU_RCC_NS_AHB5RSTR);
+    tiku_cpu_stm32n6_delay_us(2U);
     TIKU_REG32(TIKU_STM32N6_CACHEAXI_NS_CR1) |= STM32N6_CACHEAXI_CR1_EN;
     __asm__ volatile ("dsb\n\tisb" ::: "memory");
 }

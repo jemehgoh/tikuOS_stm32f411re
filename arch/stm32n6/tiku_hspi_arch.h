@@ -34,6 +34,7 @@
 #error "tiku_hspi_arch: build with TIKU_DRV_HSPI_ENABLE=1 (the DK's default)"
 #endif
 
+#include <stddef.h>
 #include <stdint.h>
 
 /** @brief Result of a PSRAM operation. */
@@ -66,8 +67,26 @@ typedef struct {
 #define TIKU_HSPI_VENDOR_APMEMORY   0x0DU
 #define TIKU_HSPI_DENSITY_256M      0x07U
 
-/** @brief Interface clock: IC3, shared with XSPI2, at 50 MHz. */
-#define TIKU_HSPI_CLOCK_HZ          50000000UL
+/**
+ * @brief Interface clock the driver brings the PSRAM to: 200 MHz, or 50 MHz.
+ *
+ * XSPI1 has its own divider, IC4 (PLL1 / 6 = 200 MHz kernel clock), not IC3,
+ * which the NOR on XSPI2 keeps at 50 MHz.  The controller starts with its
+ * prescaler at 4 (50 MHz) for the reset, the mode-register writes and the
+ * identity check, then drops it to 1, which makes it recalibrate its delay
+ * line.  50 keeps the prescaler at 4 for good (the old bus rate), as a
+ * fallback to build with.  The Makefile's TIKU_HSPI_CLOCK_MHZ sets it.
+ *
+ * tiku_hspi_clock_hz() reports what is actually running: init falls back to
+ * 50 MHz when the identity check fails at 200.
+ */
+#ifndef TIKU_HSPI_CLOCK_MHZ
+#define TIKU_HSPI_CLOCK_MHZ         200U
+#endif
+#if (TIKU_HSPI_CLOCK_MHZ != 200U) && (TIKU_HSPI_CLOCK_MHZ != 50U)
+#error "TIKU_HSPI_CLOCK_MHZ must be 200 or 50"
+#endif
+#define TIKU_HSPI_CLOCK_HZ          ((unsigned long)TIKU_HSPI_CLOCK_MHZ * 1000000UL)
 
 /** @brief Base of the memory-mapped window, reads and writes alike. */
 #define TIKU_HSPI_MMAP_BASE         0x90000000UL
@@ -75,43 +94,73 @@ typedef struct {
 /* PSRAM layout of the 32 MB device:
  *
  *   0x0000000  frame slot   4 MB  fixed DMA buffers: LTDC layers, DCMIPP targets
- *   0x0400000  tier        28 MB  TIKU_MEM_PSRAM, attached at boot
+ *   0x0400000  tier        27 MB  TIKU_MEM_PSRAM, attached at boot
+ *   0x1F00000  NPU slot     1 MB  Neural-ART working RAM (data only)
  *
- * Growing the frame slot is this one constant; the tier takes the rest.  The
- * slot is used only through TIKU_HSPI_MMAP_BASE + TIKU_HSPI_FRAME_ADDR, and
- * each user asserts its buffers fit in TIKU_HSPI_FRAME_BYTES. */
+ * Growing the frame slot is one constant; the tier takes the rest.  The slot
+ * is used only through TIKU_HSPI_MMAP_BASE + TIKU_HSPI_FRAME_ADDR, and each
+ * user asserts its buffers fit in TIKU_HSPI_FRAME_BYTES.
+ *
+ * The NPU slot exists only with TIKU_NPU_EXEC_PSRAM=1 (the Makefile's default
+ * on a build with both the NPU and this driver); without it the tier runs to
+ * the end of the device, 28 MB, as before.  It is its own MPU region, like
+ * the rest of the window execute-never: an XIP-mode model keeps only its
+ * data there and runs its code from the NOR; see tiku_hspi_npu_slot().  The
+ * tier never hands the slot out. */
+#ifndef TIKU_NPU_EXEC_PSRAM
+#define TIKU_NPU_EXEC_PSRAM         0
+#endif
+#ifndef TIKU_HSPI_NPU_BYTES
+#if TIKU_NPU_EXEC_PSRAM
+#define TIKU_HSPI_NPU_BYTES         (1UL * 1024UL * 1024UL)
+#else
+#define TIKU_HSPI_NPU_BYTES         0UL
+#endif
+#endif
 #define TIKU_HSPI_FRAME_ADDR        0x0000000UL
 #define TIKU_HSPI_FRAME_BYTES       (4UL * 1024UL * 1024UL)
 #define TIKU_HSPI_TIER_ADDR         (TIKU_HSPI_FRAME_ADDR + TIKU_HSPI_FRAME_BYTES)
-#define TIKU_HSPI_TIER_BYTES        (TIKU_HSPI_SIZE_BYTES - TIKU_HSPI_TIER_ADDR)
+#define TIKU_HSPI_NPU_ADDR          (TIKU_HSPI_SIZE_BYTES - TIKU_HSPI_NPU_BYTES)
+#define TIKU_HSPI_TIER_BYTES        (TIKU_HSPI_NPU_ADDR - TIKU_HSPI_TIER_ADDR)
+
+/** @brief Last byte of the execute-never window region, below the NPU slot. */
+#define TIKU_HSPI_WINDOW_LIMIT      (TIKU_HSPI_MMAP_BASE + TIKU_HSPI_NPU_ADDR - 1UL)
 
 _Static_assert((TIKU_HSPI_FRAME_ADDR % 4096UL) == 0U,
                "hspi frame slot must be 4 KB aligned");
 _Static_assert((TIKU_HSPI_TIER_ADDR % 4096UL) == 0U,
                "hspi tier must be 4 KB aligned");
-_Static_assert(TIKU_HSPI_TIER_ADDR < TIKU_HSPI_SIZE_BYTES,
-               "hspi frame slot leaves no room for the tier");
+_Static_assert((TIKU_HSPI_NPU_BYTES % 4096UL) == 0U,
+               "hspi NPU slot must be a multiple of 4 KB");
+_Static_assert(TIKU_HSPI_NPU_BYTES < TIKU_HSPI_SIZE_BYTES &&
+                   TIKU_HSPI_TIER_ADDR < TIKU_HSPI_NPU_ADDR,
+               "hspi frame and NPU slots leave no room for the tier");
 
 /**
  * @brief Bring up XSPI1, its pins and the VDDIO2 pads, program the device's
  *        mode registers, check the identity, then open the window.
  *
- * Never writes or resets the XSPI I/O manager, nor reprograms IC3: XSPI2 is
- * already serving the NOR through both when this runs, and the NOR driver
- * must have set them up first.  Idempotent: once ready, returns
- * TIKU_HSPI_OK without touching the hardware.
+ * Never writes or resets the XSPI I/O manager: XSPI2 is already serving the
+ * NOR through it when this runs, and the NOR driver must have set it up
+ * first.  Takes its own kernel clock, IC4 (PLL1 divided to 200 MHz), and
+ * leaves IC3, the NOR's, alone; PLL1 must be locked and divide to 200 MHz.
+ * Idempotent: once ready, returns TIKU_HSPI_OK without touching the
+ * hardware.
  *
  * Enables the MPU (PRIVDEFENA: the rest of the map is unchanged) with region
- * TIKU_MPU_REGION_HSPI over the 32 MB window, execute-never: write-back on
- * success, Device on failure, so a dead aperture is never speculated into.
+ * TIKU_MPU_REGION_HSPI over the window up to TIKU_HSPI_WINDOW_LIMIT (all 32 MB
+ * without the NPU slot), execute-never: write-back on success, Device on
+ * failure, so a dead aperture is never speculated into.  With the NPU slot,
+ * region TIKU_MPU_REGION_HSPI_NPU covers it with the same attribute, also
+ * execute-never.
  * Region TIKU_MPU_REGION_HSPI_GUARD makes the rest of the XSPI1 aperture
  * (0x92000000-0x9FFFFFFF) Device, execute-never.
  *
  * A failed init can be retried.  Test builds can force a failure with
  * TIKU_HSPI_FAULT_INJECT: 1 identity, 2 timeout, 3 clock precondition.
  *
- * @return TIKU_HSPI_OK; TIKU_HSPI_ERR_STATE when IC3 or the I/O manager is not
- *         as the NOR driver leaves them; TIKU_HSPI_ERR_TIMEOUT or
+ * @return TIKU_HSPI_OK; TIKU_HSPI_ERR_STATE when PLL1 cannot give IC4 200 MHz
+ *         or the I/O manager is not as the NOR driver leaves it; TIKU_HSPI_ERR_TIMEOUT or
  *         TIKU_HSPI_ERR_ID with the driver left unusable
  */
 tiku_hspi_err_t tiku_hspi_init(void);
@@ -262,9 +311,33 @@ tiku_hspi_err_t tiku_hspi_boot_status(void);
 int tiku_hspi_tier_attached(void);
 
 /**
+ * @brief Report the NPU slot, when a model's working RAM can go in it.
+ *
+ * An XIP-mode Neural-ART model keeps its data, GOT, .bss and epoch-controller
+ * blobs here (TIKU_NPU_EXEC_PSRAM); its code runs from the NOR.  The slot is
+ * execute-never.  Succeeds only while the driver is ready, the window is up
+ * and its cache mode is not OFF: on Device memory the installer's copies
+ * could make unaligned accesses, which fault.
+ *
+ * @param base   Receives the slot's mapped address (32-byte aligned)
+ * @param bytes  Receives its size
+ * @return 0, or -1 when there is no slot (built without TIKU_NPU_EXEC_PSRAM),
+ *         the driver is not ready or its window is down, the cache mode is
+ *         OFF, or an argument is NULL
+ * @note Do not take the window down (tiku_hspi_mmap_disable()) or set the
+ *       cache mode to OFF while a model is installed in the slot: the worker
+ *       and the NPU interrupt read the model's relocated data (epoch blocks,
+ *       GOT) there, and would fault.  Mode-register commands are safe for
+ *       the CPU, since they run with interrupts masked, but they stall the
+ *       NPU's reads of the slot for their duration, like any bus master.
+ */
+int tiku_hspi_npu_slot(uintptr_t *base, size_t *bytes);
+
+/**
  * @brief Report the clock the PSRAM is being driven at.
  *
- * @return Interface clock in Hz, or 0 before a successful init
+ * @return Interface clock in Hz (TIKU_HSPI_CLOCK_HZ, or 50 MHz after a
+ *         fall-back), or 0 before a successful init
  */
 unsigned long tiku_hspi_clock_hz(void);
 

@@ -1502,8 +1502,9 @@ tiku_mem_err_t tiku_tier_span_stats(tiku_mem_tier_t tier, uint8_t index,
  * FRAM array takes a store.  Opens and closes the NVM window itself.
  *
  * @return TIKU_MEM_OK; TIKU_MEM_ERR_INVALID on a NULL or out-of-range write,
- *         or from a worker thread or exception context; TIKU_MEM_ERR_IO when
- *         the backend write or the relock flush fails
+ *         or from a worker thread or exception context; TIKU_MEM_ERR_BUSY
+ *         when the backend is busy for now and wrote nothing (retry later);
+ *         TIKU_MEM_ERR_IO when the backend write or the relock flush fails
  */
 tiku_mem_err_t tiku_tier_nvm_write(void *dst, const void *src,
                                    tiku_mem_arch_size_t len)
@@ -1527,7 +1528,8 @@ tiku_mem_err_t tiku_tier_nvm_write(void *dst, const void *src,
                 if (rc != 0) {
                     /* Restore protection without another program attempt. */
                     tiku_mpu_arch_lock_nvm(mpu);
-                    return TIKU_MEM_ERR_IO;
+                    return rc == TIKU_NVM_WRITE_BUSY ? TIKU_MEM_ERR_BUSY
+                                                     : TIKU_MEM_ERR_IO;
                 }
                 return tiku_mpu_lock_nvm_status(mpu);
             }

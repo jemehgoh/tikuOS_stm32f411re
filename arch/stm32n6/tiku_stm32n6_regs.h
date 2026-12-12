@@ -1296,6 +1296,7 @@
 #define STM32N6_XSPI_CR_EN          (1UL << 0)
 #define STM32N6_XSPI_CR_ABORT       (1UL << 1)
 #define STM32N6_XSPI_CR_TCEN        (1UL << 3)  /* memory-mapped CS timeout */
+#define STM32N6_XSPI_CR_NOPREF      (1UL << 25) /* no prefetch in mapped mode */
 #define STM32N6_XSPI_CR_FTHRES_POS  8U
 #define STM32N6_XSPI_CR_CSSEL       (1UL << 24)
 #define STM32N6_XSPI_CR_FMODE_POS   28U
@@ -1378,6 +1379,7 @@
 #define STM32N6_RCC_AHB5RSTCR_XSPI1 (1UL << 5)
 #define STM32N6_CCIPR6_XSPI1SEL_MSK (3UL << 0)
 #define STM32N6_CCIPR6_XSPI1SEL_IC3 (2UL << 0)      /* same encoding as XSPI2SEL */
+#define STM32N6_CCIPR6_XSPI1SEL_IC4 (3UL << 0)      /* XSPI1 only: its own divider */
 
 #define STM32N6_XSPIM_P1_AF         9U
 
@@ -1566,6 +1568,9 @@
 #define STM32N6_RCC_PLL1CFGR1       (STM32N6_RCC_BASE + 0x080U)
 #define STM32N6_RCC_PLL1CFGR2       (STM32N6_RCC_BASE + 0x084U)
 #define STM32N6_RCC_PLL1CFGR3       (STM32N6_RCC_BASE + 0x088U)
+#define STM32N6_RCC_PLL2CFGR1       (STM32N6_RCC_BASE + 0x090U)
+#define STM32N6_RCC_PLL2CFGR2       (STM32N6_RCC_BASE + 0x094U)
+#define STM32N6_RCC_PLL2CFGR3       (STM32N6_RCC_BASE + 0x098U)
 #define STM32N6_RCC_PLL4CFGR1       (STM32N6_RCC_BASE + 0x0B0U)
 #define STM32N6_RCC_PLL4CFGR2       (STM32N6_RCC_BASE + 0x0B4U)
 #define STM32N6_RCC_PLL4CFGR3       (STM32N6_RCC_BASE + 0x0B8U)
@@ -1576,6 +1581,8 @@
 #define STM32N6_RCC_CR_PLL1ON       (1UL << 8)
 #define STM32N6_RCC_SR_HSERDY       (1UL << 4)
 #define STM32N6_RCC_SR_PLL1RDY      (1UL << 8)
+#define STM32N6_RCC_CR_PLL2ON       (1UL << 9)
+#define STM32N6_RCC_SR_PLL2RDY      (1UL << 9)
 #define STM32N6_RCC_CR_PLL4ON       (1UL << 11)
 #define STM32N6_RCC_SR_PLL4RDY      (1UL << 11)
 
@@ -1613,6 +1620,23 @@
 #define STM32N6_PLL1_PDIV1_MSK      (7UL << 27)
 #define STM32N6_PLL1_PDIVEN         (1UL << 30)
 
+/* PLL2 fields mirror PLL1 (CFGR1: N, M, BYP, SEL; CFGR3: P dividers and
+ * enable).  CFGR3 bit 2 disables the spread-spectrum modulator, which ST's
+ * HAL sets before configuring any PLL. */
+#define STM32N6_PLL2_DIVN_POS       STM32N6_PLL1_DIVN_POS
+#define STM32N6_PLL2_DIVN_MSK       STM32N6_PLL1_DIVN_MSK
+#define STM32N6_PLL2_DIVM_POS       STM32N6_PLL1_DIVM_POS
+#define STM32N6_PLL2_DIVM_MSK       STM32N6_PLL1_DIVM_MSK
+#define STM32N6_PLL2_BYP            STM32N6_PLL1_BYP
+#define STM32N6_PLL2_SEL_POS        STM32N6_PLL1_SEL_POS
+#define STM32N6_PLL2_SEL_MSK        STM32N6_PLL1_SEL_MSK
+#define STM32N6_PLL2_PDIV1_POS      STM32N6_PLL1_PDIV1_POS
+#define STM32N6_PLL2_PDIV1_MSK      STM32N6_PLL1_PDIV1_MSK
+#define STM32N6_PLL2_PDIV2_POS      STM32N6_PLL1_PDIV2_POS
+#define STM32N6_PLL2_PDIV2_MSK      STM32N6_PLL1_PDIV2_MSK
+#define STM32N6_PLL2_PDIVEN         STM32N6_PLL1_PDIVEN
+#define STM32N6_PLL2_MODSSDIS       (1UL << 2)
+
 /* PLL4 fields mirror PLL1. The PLL4 VCO is configured in integer mode and
  * its P/Q outputs use divide-by-one for the IC clock fabric. */
 #define STM32N6_PLL4_DIVN_POS       8U
@@ -1634,6 +1658,8 @@
 #define STM32N6_IC_SEL_POS          28U
 #define STM32N6_IC_SEL_MSK          (3UL << 28)
 #define STM32N6_IC_SEL_PLL1         0UL
+#define STM32N6_IC_SEL_PLL2         1UL
+#define STM32N6_IC_SEL_PLL3         2UL
 #define STM32N6_IC_SEL_PLL4         3UL
 #define STM32N6_RCC_IC16            16U
 #define STM32N6_RCC_DIVENR_IC16     (1UL << (STM32N6_RCC_IC16 - 1U))

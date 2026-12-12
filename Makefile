@@ -1268,13 +1268,77 @@ CFLAGS += -ffunction-sections -fdata-sections
 TIKU_TIER_SRAM_MIN ?= 262144
 CFLAGS += -DTIKU_TIER_SRAM_MIN=$(TIKU_TIER_SRAM_MIN)
 CFLAGS += -DTIKU_TIER_SRAM_DERIVED=1
+# TIKU_NPU_EXEC_PSRAM=1 puts an XIP-mode model's working RAM (its data, GOT,
+# .bss and epoch-controller blob buffer, about 309 KB for the COCO model) in
+# a 1 MB slot at the top of the PSRAM instead of the NPU's SRAM reservation,
+# falling back to SRAM when the PSRAM is not up.  It takes 1 MB from the
+# PSRAM tier and makes that slot its own MPU region, data only and
+# execute-never (see tiku_hspi_arch.h).  It needs both the NPU and the PSRAM
+# driver; 0 leaves the PSRAM layout and the load path as before.
+TIKU_NPU_EXEC_PSRAM ?= 1
 # Reserved Neural-ART workspace.  The reservation is an STM32N6 NPU build
 # property, not a generic memory-tier setting.  The linker still consumes the
 # reservation symbol only for NPU-enabled builds.
+#
+# Its default follows where a model's working RAM goes.  With the PSRAM slot
+# the reservation holds only the activation pools (npuRAM4-6, 0x34270000 to
+# 0x343C0000, 0x150000 bytes), and the 448 KB below it stays in the general
+# SRAM tier.  Without it the reservation also holds the working RAM at its
+# base (0x34200000, 0x1c0000 bytes).  Either value can be overridden.
+ifeq ($(TIKU_NPU_ENABLE)$(TIKU_DRV_HSPI_ENABLE)$(TIKU_NPU_EXEC_PSRAM),111)
+TIKU_NPU_SRAM_RESERVE_SIZE ?= 1376256  # 0x150000 bytes
+else
 TIKU_NPU_SRAM_RESERVE_SIZE ?= 1835008  # 0x1c0000 bytes
+endif
 ifeq ($(TIKU_NPU_ENABLE),1)
 CFLAGS += -DTIKU_NPU_SRAM_RESERVE_SIZE=$(TIKU_NPU_SRAM_RESERVE_SIZE)
 endif
+ifeq ($(TIKU_NPU_ENABLE)$(TIKU_DRV_HSPI_ENABLE),11)
+CFLAGS += -DTIKU_NPU_EXEC_PSRAM=$(TIKU_NPU_EXEC_PSRAM)
+endif
+# TIKU_NPU_LOAD_XIP=1 installs relocatable models in XIP mode: the CPU runs a
+# model's code in place from the NOR window, and only its data, GOT and .bss
+# (with the epoch-controller blob buffer) go in the working RAM, which then
+# needs no execute permission.  The NOR window must stay mapped while a model
+# is installed.  0 keeps the older COPY mode (code copied into the working
+# RAM), which needs executable working RAM: only with TIKU_NPU_EXEC_PSRAM=0,
+# since the PSRAM NPU slot is execute-never.
+TIKU_NPU_LOAD_XIP ?= 1
+ifeq ($(TIKU_NPU_ENABLE),1)
+CFLAGS += -DTIKU_NPU_LOAD_XIP=$(TIKU_NPU_LOAD_XIP)
+endif
+ifeq ($(TIKU_NPU_ENABLE)$(TIKU_DRV_HSPI_ENABLE)$(TIKU_NPU_EXEC_PSRAM)$(TIKU_NPU_LOAD_XIP),1110)
+$(error TIKU_NPU_LOAD_XIP=0 (COPY mode) needs executable working RAM, but the PSRAM NPU slot is execute-never; build with TIKU_NPU_EXEC_PSRAM=0 for COPY in SRAM)
+endif
+# TIKU_STM32N6_NPU_CLK_800=1 runs the NPU (IC6) and the NPU RAMs (IC11) at
+# ST's nominal-voltage 800 MHz from PLL2, which is HSI / 2 x 25 and independent
+# of PLL1, so the core and XSPI rates are unchanged.  0 divides both from PLL1
+# as before (300 and 400 MHz).  If PLL2 does not lock the build falls back to
+# the PLL1 dividers.  Default: on with the NPU, off without it (then AXISRAM3-6
+# is general SRAM and its clock stays as it was).  See npu_clock_plan.md.
+ifeq ($(TIKU_NPU_ENABLE),1)
+TIKU_STM32N6_NPU_CLK_800 ?= 1
+else
+TIKU_STM32N6_NPU_CLK_800 ?= 0
+endif
+CFLAGS += -DTIKU_STM32N6_NPU_CLK_800=$(TIKU_STM32N6_NPU_CLK_800)
+# TIKU_STM32N6_CPU_MHZ is the core rate boot sets (IC1 = PLL1 1200 MHz / n), and
+# the rate the pre-measurement delay loops assume.  Only IC1 moves: the system
+# bus, NPU, NPU RAMs, PSRAM and NOR keep their clocks.  600 is ST's nominal
+# voltage rate and needs no rail change; 800 needs the overdrive rail and is not
+# offered here.  Default 150 until the 600 MHz test matrix passes (see
+# cpu_clock_plan.md).  A rate saved by the shell's freq command overrides it.
+TIKU_STM32N6_CPU_MHZ ?= 150
+ifeq ($(filter 100 120 150 200 240 300 400 600,$(TIKU_STM32N6_CPU_MHZ)),)
+$(error TIKU_STM32N6_CPU_MHZ=$(TIKU_STM32N6_CPU_MHZ) is not one of 100 120 150 200 240 300 400 600 (divisors of PLL1's 1200 MHz, at most 600))
+endif
+CFLAGS += -DMAIN_CPU_FREQ=$(TIKU_STM32N6_CPU_MHZ)
+CFLAGS += -DTIKU_STM32N6_CPU_HZ=$(TIKU_STM32N6_CPU_MHZ)000000UL
+# TIKU_HSPI_CLOCK_MHZ is the PSRAM (XSPI1) interface clock: 200 from its own
+# divider IC4, ST's rate for the part, or 50 for the old bus rate.  The NOR on
+# XSPI2 stays at 50 MHz on IC3 either way.  Only the PSRAM driver reads it.
+TIKU_HSPI_CLOCK_MHZ ?= 200
+CFLAGS += -DTIKU_HSPI_CLOCK_MHZ=$(TIKU_HSPI_CLOCK_MHZ)
 
 else ifeq ($(TIKU_PLATFORM),ra8p1)
 

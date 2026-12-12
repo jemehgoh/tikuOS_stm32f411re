@@ -18,6 +18,7 @@
 #include "tiku_ospi_arch.h"
 #include "tiku_cache_arch.h"
 #include "tiku_gpio_arch.h"
+#include "tiku_cpu_common.h"
 #include "tiku_stm32n6_regs.h"
 
 /* IC3 carries the XSPI kernel clock. PLL1 runs at 1200 MHz, so a divider of 24
@@ -32,7 +33,7 @@
 /* Bounded so a wedged controller or flash costs an error rather than hanging
  * the caller. */
 #define OSPI_SPINS                2000000UL
-#define OSPI_RESET_SPINS          100000UL
+#define OSPI_RESET_US             3000U    /* NOR reset recovery, in time */
 #define OSPI_ERASE_SPINS          200000000UL
 
 /* SPI command set. */
@@ -161,6 +162,9 @@ typedef struct {
 
 static uint8_t ospi_ready;
 static uint8_t ospi_mmap;
+/* Holds taken by tiku_ospi_window_hold(); the window stays mapped while
+ * non-zero. */
+static uint8_t ospi_hold;
 static unsigned long ospi_clock_hz_value;
 
 static tiku_ospi_err_t ospi_mmap_disable_internal(void);
@@ -176,10 +180,11 @@ static int ospi_wait(uint32_t reg, uint32_t mask, int want_set,
     return 0;
 }
 
-static void ospi_delay(unsigned long spins) {
-    while (spins-- > 0UL) {
-        __asm__ volatile ("nop");
-    }
+/* NOR reset recovery.  A nop loop is core-bound, so it shrank with the core
+ * clock (about 2 to 3 ms at 150 MHz, a quarter of that at 600 MHz); the wait
+ * is now in time, from the measured spin rate. */
+static void ospi_delay_us(unsigned int us) {
+    tiku_cpu_stm32n6_delay_us(us);
 }
 
 static void ospi_finish(void) {
@@ -483,7 +488,7 @@ static tiku_ospi_err_t ospi_spi_reset(void) {
     }
     rc = ospi_spi_command(OSPI_CMD_SPI_RESET, 0UL, 0U, NULL, 0U, 1U);
     if (rc == TIKU_OSPI_OK) {
-        ospi_delay(OSPI_RESET_SPINS);
+        ospi_delay_us(OSPI_RESET_US);
     }
     return rc;
 }
@@ -498,7 +503,7 @@ static tiku_ospi_err_t ospi_opi_dtr_reset(void) {
     rc = ospi_opi_dtr_command(OSPI_CMD_OPI_RESET, 0UL, 0U, NULL, 0U, 1U,
                               0U, OSPI_WRITE_DUMMY_CYCLES);
     if (rc == TIKU_OSPI_OK) {
-        ospi_delay(OSPI_RESET_SPINS);
+        ospi_delay_us(OSPI_RESET_US);
     }
     return rc;
 }
@@ -973,6 +978,11 @@ static tiku_ospi_err_t ospi_mmap_disable_internal(void) {
     if (!ospi_mmap) {
         return TIKU_OSPI_OK;
     }
+    /* Every way the window comes down passes here, so this one check keeps
+     * it mapped for a holder (an inference reading the NOR). */
+    if (ospi_hold != 0U) {
+        return TIKU_OSPI_ERR_BUSY;
+    }
 
     TIKU_REG32(STM32N6_XSPI_CR) |= STM32N6_XSPI_CR_ABORT;
     if (!ospi_wait(STM32N6_XSPI_CR, STM32N6_XSPI_CR_ABORT, 0,
@@ -1018,6 +1028,31 @@ tiku_ospi_err_t tiku_ospi_mmap_enable(void) {
 
 tiku_ospi_err_t tiku_ospi_mmap_disable(void) {
     return ospi_mmap_disable_internal();
+}
+
+tiku_ospi_err_t tiku_ospi_window_hold(void) {
+    if (!ospi_ready) {
+        return TIKU_OSPI_ERR_STATE;
+    }
+    if (ospi_hold == UINT8_MAX) {
+        return TIKU_OSPI_ERR_STATE;
+    }
+    tiku_ospi_err_t rc = tiku_ospi_mmap_enable();
+    if (rc != TIKU_OSPI_OK) {
+        return rc;
+    }
+    ospi_hold++;
+    return TIKU_OSPI_OK;
+}
+
+void tiku_ospi_window_release(void) {
+    if (ospi_hold != 0U) {
+        ospi_hold--;
+    }
+}
+
+int tiku_ospi_window_held(void) {
+    return ospi_hold != 0U ? 1 : 0;
 }
 
 unsigned long tiku_ospi_clock_hz(void) {
