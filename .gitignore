@@ -94,6 +94,8 @@ tikuConsole/
 apps/
 # tests/ is the tikutests repo, cloned in place and versioned separately.
 tests/
+# host/ is the host-side serial harness repo (tikuharness), versioned separately.
+host/
 applications/tracker/
 
 # Python bytecode cache

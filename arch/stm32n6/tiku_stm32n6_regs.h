@@ -1296,6 +1296,7 @@
 #define STM32N6_XSPI_CR_EN          (1UL << 0)
 #define STM32N6_XSPI_CR_ABORT       (1UL << 1)
 #define STM32N6_XSPI_CR_TCEN        (1UL << 3)  /* memory-mapped CS timeout */
+#define STM32N6_XSPI_CR_NOPREF      (1UL << 25) /* no prefetch in mapped mode */
 #define STM32N6_XSPI_CR_FTHRES_POS  8U
 #define STM32N6_XSPI_CR_CSSEL       (1UL << 24)
 #define STM32N6_XSPI_CR_FMODE_POS   28U
@@ -1378,6 +1379,7 @@
 #define STM32N6_RCC_AHB5RSTCR_XSPI1 (1UL << 5)
 #define STM32N6_CCIPR6_XSPI1SEL_MSK (3UL << 0)
 #define STM32N6_CCIPR6_XSPI1SEL_IC3 (2UL << 0)      /* same encoding as XSPI2SEL */
+#define STM32N6_CCIPR6_XSPI1SEL_IC4 (3UL << 0)      /* XSPI1 only: its own divider */
 
 #define STM32N6_XSPIM_P1_AF         9U
 

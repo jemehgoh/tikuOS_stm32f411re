@@ -67,8 +67,26 @@ typedef struct {
 #define TIKU_HSPI_VENDOR_APMEMORY   0x0DU
 #define TIKU_HSPI_DENSITY_256M      0x07U
 
-/** @brief Interface clock: IC3, shared with XSPI2, at 50 MHz. */
-#define TIKU_HSPI_CLOCK_HZ          50000000UL
+/**
+ * @brief Interface clock the driver brings the PSRAM to: 200 MHz, or 50 MHz.
+ *
+ * XSPI1 has its own divider, IC4 (PLL1 / 6 = 200 MHz kernel clock), not IC3,
+ * which the NOR on XSPI2 keeps at 50 MHz.  The controller starts with its
+ * prescaler at 4 (50 MHz) for the reset, the mode-register writes and the
+ * identity check, then drops it to 1, which makes it recalibrate its delay
+ * line.  50 keeps the prescaler at 4 for good (the old bus rate), as a
+ * fallback to build with.  The Makefile's TIKU_HSPI_CLOCK_MHZ sets it.
+ *
+ * tiku_hspi_clock_hz() reports what is actually running: init falls back to
+ * 50 MHz when the identity check fails at 200.
+ */
+#ifndef TIKU_HSPI_CLOCK_MHZ
+#define TIKU_HSPI_CLOCK_MHZ         200U
+#endif
+#if (TIKU_HSPI_CLOCK_MHZ != 200U) && (TIKU_HSPI_CLOCK_MHZ != 50U)
+#error "TIKU_HSPI_CLOCK_MHZ must be 200 or 50"
+#endif
+#define TIKU_HSPI_CLOCK_HZ          ((unsigned long)TIKU_HSPI_CLOCK_MHZ * 1000000UL)
 
 /** @brief Base of the memory-mapped window, reads and writes alike. */
 #define TIKU_HSPI_MMAP_BASE         0x90000000UL
@@ -122,10 +140,12 @@ _Static_assert(TIKU_HSPI_NPU_BYTES < TIKU_HSPI_SIZE_BYTES &&
  * @brief Bring up XSPI1, its pins and the VDDIO2 pads, program the device's
  *        mode registers, check the identity, then open the window.
  *
- * Never writes or resets the XSPI I/O manager, nor reprograms IC3: XSPI2 is
- * already serving the NOR through both when this runs, and the NOR driver
- * must have set them up first.  Idempotent: once ready, returns
- * TIKU_HSPI_OK without touching the hardware.
+ * Never writes or resets the XSPI I/O manager: XSPI2 is already serving the
+ * NOR through it when this runs, and the NOR driver must have set it up
+ * first.  Takes its own kernel clock, IC4 (PLL1 divided to 200 MHz), and
+ * leaves IC3, the NOR's, alone; PLL1 must be locked and divide to 200 MHz.
+ * Idempotent: once ready, returns TIKU_HSPI_OK without touching the
+ * hardware.
  *
  * Enables the MPU (PRIVDEFENA: the rest of the map is unchanged) with region
  * TIKU_MPU_REGION_HSPI over the window up to TIKU_HSPI_WINDOW_LIMIT (all 32 MB
@@ -139,8 +159,8 @@ _Static_assert(TIKU_HSPI_NPU_BYTES < TIKU_HSPI_SIZE_BYTES &&
  * A failed init can be retried.  Test builds can force a failure with
  * TIKU_HSPI_FAULT_INJECT: 1 identity, 2 timeout, 3 clock precondition.
  *
- * @return TIKU_HSPI_OK; TIKU_HSPI_ERR_STATE when IC3 or the I/O manager is not
- *         as the NOR driver leaves them; TIKU_HSPI_ERR_TIMEOUT or
+ * @return TIKU_HSPI_OK; TIKU_HSPI_ERR_STATE when PLL1 cannot give IC4 200 MHz
+ *         or the I/O manager is not as the NOR driver leaves it; TIKU_HSPI_ERR_TIMEOUT or
  *         TIKU_HSPI_ERR_ID with the driver left unusable
  */
 tiku_hspi_err_t tiku_hspi_init(void);
@@ -316,7 +336,8 @@ int tiku_hspi_npu_slot(uintptr_t *base, size_t *bytes);
 /**
  * @brief Report the clock the PSRAM is being driven at.
  *
- * @return Interface clock in Hz, or 0 before a successful init
+ * @return Interface clock in Hz (TIKU_HSPI_CLOCK_HZ, or 50 MHz after a
+ *         fall-back), or 0 before a successful init
  */
 unsigned long tiku_hspi_clock_hz(void);
 
