@@ -90,6 +90,7 @@ typedef struct {
     size_t root_used;
     uint8_t exec_active;
     uint8_t exec_in_psram;
+    uint8_t ext_in_psram;
     uint8_t ext_active;
     uint8_t fixed_count;
     uint8_t fixed_active_count;
@@ -100,6 +101,8 @@ unsigned tiku_npu_llaton_test_install_calls(void);
 void tiku_npu_llaton_test_set_exec_placement(int placement);
 /* 1 when a load right now would be offered the PSRAM slot, else 0. */
 int tiku_npu_llaton_test_exec_psram_available(void);
+/* 1 when a load right now would be offered the PSRAM slot's ext part. */
+int tiku_npu_llaton_test_ext_psram_available(void);
 int tiku_npu_llaton_test_release_resources(void);
 int tiku_npu_llaton_test_get_resource_trace(
     tiku_npu_llaton_resource_trace_t *out);
@@ -136,6 +139,7 @@ typedef struct {
     uint8_t runtime_initialized;
     uint8_t exec_active;
     uint8_t exec_in_psram;
+    uint8_t ext_in_psram;
     uint8_t ext_active;
     uint8_t fixed_count;
     uint8_t fixed_active_count;

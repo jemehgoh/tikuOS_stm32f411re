@@ -106,17 +106,41 @@ typedef struct {
  * the end of the device, 28 MB, as before.  It is its own MPU region, like
  * the rest of the window execute-never: an XIP-mode model keeps only its
  * data there and runs its code from the NOR; see tiku_hspi_npu_slot().  The
- * tier never hands the slot out. */
+ * tier never hands the slot out.
+ *
+ * TIKU_NPU_EXT_PSRAM=1 (it needs TIKU_NPU_EXEC_PSRAM=1) grows the slot with an
+ * ext part, TIKU_HSPI_NPU_EXT_BYTES (3 MB), right above the working-RAM part,
+ * for a model's external activation RAM (relocatable pool id 1; see
+ * tiku_hspi_npu_ext_slot()).  The slot is then TIKU_HSPI_NPU_BYTES = working
+ * RAM part + ext part, still one MPU region, and the tier shrinks by the ext
+ * part (27 MB to 24 MB):
+ *
+ *   TIKU_HSPI_NPU_ADDR                      working-RAM part, 1 MB
+ *   TIKU_HSPI_NPU_ADDR + EXEC_BYTES         ext part
+ *   TIKU_HSPI_SIZE_BYTES                    end of the device
+ */
 #ifndef TIKU_NPU_EXEC_PSRAM
 #define TIKU_NPU_EXEC_PSRAM         0
 #endif
-#ifndef TIKU_HSPI_NPU_BYTES
+#ifndef TIKU_NPU_EXT_PSRAM
+#define TIKU_NPU_EXT_PSRAM          0
+#endif
+#ifndef TIKU_HSPI_NPU_EXEC_BYTES
 #if TIKU_NPU_EXEC_PSRAM
-#define TIKU_HSPI_NPU_BYTES         (1UL * 1024UL * 1024UL)
+#define TIKU_HSPI_NPU_EXEC_BYTES    (1UL * 1024UL * 1024UL)
 #else
-#define TIKU_HSPI_NPU_BYTES         0UL
+#define TIKU_HSPI_NPU_EXEC_BYTES    0UL
 #endif
 #endif
+#ifndef TIKU_HSPI_NPU_EXT_BYTES
+#if TIKU_NPU_EXT_PSRAM
+#define TIKU_HSPI_NPU_EXT_BYTES     (3UL * 1024UL * 1024UL)
+#else
+#define TIKU_HSPI_NPU_EXT_BYTES     0UL
+#endif
+#endif
+#define TIKU_HSPI_NPU_BYTES         (TIKU_HSPI_NPU_EXEC_BYTES + \
+                                     TIKU_HSPI_NPU_EXT_BYTES)
 #define TIKU_HSPI_FRAME_ADDR        0x0000000UL
 #define TIKU_HSPI_FRAME_BYTES       (4UL * 1024UL * 1024UL)
 #define TIKU_HSPI_TIER_ADDR         (TIKU_HSPI_FRAME_ADDR + TIKU_HSPI_FRAME_BYTES)
@@ -130,8 +154,14 @@ _Static_assert((TIKU_HSPI_FRAME_ADDR % 4096UL) == 0U,
                "hspi frame slot must be 4 KB aligned");
 _Static_assert((TIKU_HSPI_TIER_ADDR % 4096UL) == 0U,
                "hspi tier must be 4 KB aligned");
-_Static_assert((TIKU_HSPI_NPU_BYTES % 4096UL) == 0U,
-               "hspi NPU slot must be a multiple of 4 KB");
+_Static_assert((TIKU_HSPI_NPU_EXEC_BYTES % 4096UL) == 0U,
+               "hspi NPU working-RAM part must be a multiple of 4 KB");
+_Static_assert((TIKU_HSPI_NPU_EXT_BYTES % 4096UL) == 0U,
+               "hspi NPU ext part must be a multiple of 4 KB");
+_Static_assert(TIKU_HSPI_NPU_EXT_BYTES == 0UL ||
+                   TIKU_HSPI_NPU_EXEC_BYTES != 0UL,
+               "the hspi NPU ext part needs the working-RAM part "
+               "(TIKU_NPU_EXT_PSRAM needs TIKU_NPU_EXEC_PSRAM)");
 _Static_assert(TIKU_HSPI_NPU_BYTES < TIKU_HSPI_SIZE_BYTES &&
                    TIKU_HSPI_TIER_ADDR < TIKU_HSPI_NPU_ADDR,
                "hspi frame and NPU slots leave no room for the tier");
@@ -151,8 +181,8 @@ _Static_assert(TIKU_HSPI_NPU_BYTES < TIKU_HSPI_SIZE_BYTES &&
  * TIKU_MPU_REGION_HSPI over the window up to TIKU_HSPI_WINDOW_LIMIT (all 32 MB
  * without the NPU slot), execute-never: write-back on success, Device on
  * failure, so a dead aperture is never speculated into.  With the NPU slot,
- * region TIKU_MPU_REGION_HSPI_NPU covers it with the same attribute, also
- * execute-never.
+ * region TIKU_MPU_REGION_HSPI_NPU covers it (both parts) with the same
+ * attribute, also execute-never.
  * Region TIKU_MPU_REGION_HSPI_GUARD makes the rest of the XSPI1 aperture
  * (0x92000000-0x9FFFFFFF) Device, execute-never.
  *
@@ -311,7 +341,8 @@ tiku_hspi_err_t tiku_hspi_boot_status(void);
 int tiku_hspi_tier_attached(void);
 
 /**
- * @brief Report the NPU slot, when a model's working RAM can go in it.
+ * @brief Report the working-RAM part of the NPU slot, when a model's working
+ *        RAM can go in it.
  *
  * An XIP-mode Neural-ART model keeps its data, GOT, .bss and epoch-controller
  * blobs here (TIKU_NPU_EXEC_PSRAM); its code runs from the NOR.  The slot is
@@ -319,7 +350,10 @@ int tiku_hspi_tier_attached(void);
  * and its cache mode is not OFF: on Device memory the installer's copies
  * could make unaligned accesses, which fault.
  *
- * @param base   Receives the slot's mapped address (32-byte aligned)
+ * Only the working-RAM part (TIKU_HSPI_NPU_EXEC_BYTES): with
+ * TIKU_NPU_EXT_PSRAM the ext part above it is tiku_hspi_npu_ext_slot()'s.
+ *
+ * @param base   Receives the part's mapped address (32-byte aligned)
  * @param bytes  Receives its size
  * @return 0, or -1 when there is no slot (built without TIKU_NPU_EXEC_PSRAM),
  *         the driver is not ready or its window is down, the cache mode is
@@ -332,6 +366,25 @@ int tiku_hspi_tier_attached(void);
  *       NPU's reads of the slot for their duration, like any bus master.
  */
 int tiku_hspi_npu_slot(uintptr_t *base, size_t *bytes);
+
+/**
+ * @brief Report the ext part of the NPU slot, when a model's external
+ *        activation RAM can go in it.
+ *
+ * A model compiled with a writable external pool (relocatable pool id 1,
+ * rt_ctx.ext_ram_sz) keeps its activations that did not fit the NPU SRAM
+ * here (TIKU_NPU_EXT_PSRAM).  Same region, attribute and conditions as
+ * tiku_hspi_npu_slot(), and the same rules for the window and the cache
+ * mode; the NPU, not the CPU, reads and writes it.  It starts right above
+ * the working-RAM part and ends at the end of the device.
+ *
+ * @param base   Receives the part's mapped address (32-byte aligned)
+ * @param bytes  Receives its size (TIKU_HSPI_NPU_EXT_BYTES)
+ * @return 0, or -1 when there is no ext part (built without
+ *         TIKU_NPU_EXT_PSRAM), the driver is not ready or its window is
+ *         down, the cache mode is OFF, or an argument is NULL
+ */
+int tiku_hspi_npu_ext_slot(uintptr_t *base, size_t *bytes);
 
 /**
  * @brief Report the clock the PSRAM is being driven at.

@@ -1276,6 +1276,19 @@ CFLAGS += -DTIKU_TIER_SRAM_DERIVED=1
 # execute-never (see tiku_hspi_arch.h).  It needs both the NPU and the PSRAM
 # driver; 0 leaves the PSRAM layout and the load path as before.
 TIKU_NPU_EXEC_PSRAM ?= 1
+# TIKU_NPU_EXT_PSRAM=1 adds a 3 MB ext part (TIKU_HSPI_NPU_EXT_BYTES) to that
+# PSRAM slot for a model's external activation RAM (relocatable pool id 1), for
+# models whose activations do not fit the NPU SRAM, such as the 320x320 COCO
+# model (2.34 MB).  It takes 3 MB more from the PSRAM tier (27 MB to 24 MB) and
+# needs TIKU_NPU_EXEC_PSRAM=1.  0 (the default) leaves the PSRAM layout as
+# before.  See npu_ext_psram_plan.md.
+TIKU_NPU_EXT_PSRAM ?= 0
+TIKU_HSPI_NPU_EXT_BYTES ?= 3145728
+ifeq ($(TIKU_NPU_EXT_PSRAM),1)
+ifneq ($(TIKU_NPU_ENABLE)$(TIKU_DRV_HSPI_ENABLE)$(TIKU_NPU_EXEC_PSRAM),111)
+$(error TIKU_NPU_EXT_PSRAM=1 needs the NPU, the PSRAM driver and TIKU_NPU_EXEC_PSRAM=1: the external RAM is the upper part of the PSRAM NPU slot)
+endif
+endif
 # Reserved Neural-ART workspace.  The reservation is an STM32N6 NPU build
 # property, not a generic memory-tier setting.  The linker still consumes the
 # reservation symbol only for NPU-enabled builds.
@@ -1295,6 +1308,10 @@ CFLAGS += -DTIKU_NPU_SRAM_RESERVE_SIZE=$(TIKU_NPU_SRAM_RESERVE_SIZE)
 endif
 ifeq ($(TIKU_NPU_ENABLE)$(TIKU_DRV_HSPI_ENABLE),11)
 CFLAGS += -DTIKU_NPU_EXEC_PSRAM=$(TIKU_NPU_EXEC_PSRAM)
+CFLAGS += -DTIKU_NPU_EXT_PSRAM=$(TIKU_NPU_EXT_PSRAM)
+ifeq ($(TIKU_NPU_EXT_PSRAM),1)
+CFLAGS += -DTIKU_HSPI_NPU_EXT_BYTES=$(TIKU_HSPI_NPU_EXT_BYTES)UL
+endif
 endif
 # TIKU_NPU_LOAD_XIP=1 installs relocatable models in XIP mode: the CPU runs a
 # model's code in place from the NOR window, and only its data, GOT and .bss

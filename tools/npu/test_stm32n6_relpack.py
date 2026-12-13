@@ -111,6 +111,109 @@ class RawRelpackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "split"):
             relpack.validate(bytes(image))
 
+    # --- external activation RAM (relocatable pool id 1) -------------------
+
+    EXT_FLAGS = 0x01020201      # RELOC, ACTIV, WRITE, id 1
+
+    def _with_ext_pool(self, ext_ram: int = 4096, pool_size: int = 4096,
+                       flags: int = EXT_FLAGS, dst: int = 0,
+                       pool: int = 0, second: int | None = None) -> bytes:
+        """The deployed image with descriptor `pool` (a SRAM RESET pool)
+        turned into an external RAM pool and rt_ctx.ext_ram_sz set."""
+        image = bytearray(self.image)
+        words = struct.unpack_from("<26I", image, 0)
+        mask = 0x0FFFFFFF
+        data_data = words[4] & mask
+        table = data_data + (words[11] & mask)
+        ctx_at = data_data + (words[25] & mask)
+        struct.pack_into("<I", image, ctx_at + 32, ext_ram)
+        struct.pack_into("<4I", image, table + 20 * pool + 4,
+                         flags, 0, dst, pool_size)
+        if second is not None:
+            struct.pack_into("<4I", image, table + 20 * second + 4,
+                             flags, 0, dst, pool_size)
+        return bytes(image)
+
+    def test_deployed_model_needs_no_external_ram(self) -> None:
+        self.assertEqual(relpack.ext_ram_size(self.image), 0)
+        self.assertEqual(relpack.validate(self.image)["ext_ram_bytes"], 0)
+
+    def test_external_ram_pool_is_accepted(self) -> None:
+        image = self._with_ext_pool()
+        self.assertEqual(relpack.ext_ram_size(image), 4096)
+        self.assertEqual(relpack.validate(image)["ext_ram_bytes"], 4096)
+        # The adapter rounds the pool up to 32 B and the model's size to 8 B.
+        relpack.validate(self._with_ext_pool(ext_ram=4096, pool_size=4065))
+
+    def test_external_ram_size_is_rounded_to_eight(self) -> None:
+        self.assertEqual(
+            relpack.ext_ram_size(self._with_ext_pool(ext_ram=4090,
+                                                     pool_size=4064)), 4096)
+
+    def test_bad_external_ram_pools_are_rejected(self) -> None:
+        cases = (
+            ("read-only", dict(flags=0x01020101), "writable activations"),
+            ("params dtype", dict(flags=0x01010201), "writable activations"),
+            ("fixed address", dict(dst=0x90000000), "no fixed address"),
+            ("pool over ext_ram_sz", dict(ext_ram=4096, pool_size=4097),
+             "needs 4128 B"),
+            ("ext_ram_sz zero", dict(ext_ram=0), "asks for 0 B"),
+            ("two pools", dict(second=1), "more than one"),
+            ("id 2", dict(flags=0x01020202), "ID 2 is unsupported"),
+        )
+        for label, kwargs, message in cases:
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValueError, message):
+                    relpack.validate(self._with_ext_pool(**kwargs))
+
+    def test_external_ram_without_a_pool_is_rejected(self) -> None:
+        image = bytearray(self.image)
+        words = struct.unpack_from("<26I", image, 0)
+        ctx_at = (words[4] & 0x0FFFFFFF) + (words[25] & 0x0FFFFFFF)
+        struct.pack_into("<I", image, ctx_at + 32, 4096)
+        with self.assertRaisesRegex(ValueError, "no external activation pool"):
+            relpack.validate(bytes(image))
+
+    def test_external_ram_limit(self) -> None:
+        image = self._with_ext_pool(ext_ram=4096, pool_size=4096)
+        self.assertEqual(relpack.validate(image, max_ext_ram=4096)
+                         ["ext_ram_bytes"], 4096)
+        with self.assertRaisesRegex(ValueError, "4096 B of external RAM.*"
+                                                "at most 4095 B"):
+            relpack.validate(image, max_ext_ram=4095)
+        with self.assertRaisesRegex(ValueError, "at most 0 B"):
+            relpack.validate(image, max_ext_ram=0)
+        self.assertEqual(relpack.DEFAULT_MAX_EXT_RAM, 3 * 1024 * 1024)
+
+    def test_manifest_records_external_ram(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = self._run_cli(directory)
+            header = (Path(directory) / "tiku_n6_model_manifest.h").read_text()
+        self.assertEqual(manifest["ext_ram_bytes"], 0)
+        self.assertIn("TIKU_NPU_MODEL_EXT_RAM_BYTES 0U", header)
+
+    def test_cli_external_ram_manifest_and_limit(self) -> None:
+        image = self._with_ext_pool(ext_ram=4096, pool_size=4096)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "ext.bin"
+            source.write_bytes(image)
+            output_root = Path(directory) / "out"
+            header = Path(directory) / "manifest.h"
+            command = [sys.executable, str(SCRIPT), str(source),
+                       "--output-root", str(output_root), "--name", "ext.bin",
+                       "--manifest-header", str(header)]
+            subprocess.run(command, cwd=ROOT, check=True,
+                           stdout=subprocess.DEVNULL)
+            manifest = json.loads(
+                (output_root / "ext.bin.manifest.json").read_text())
+            self.assertEqual(manifest["ext_ram_bytes"], 4096)
+            self.assertIn("TIKU_NPU_MODEL_EXT_RAM_BYTES 4096U",
+                          header.read_text())
+            refused = subprocess.run(command + ["--max-ext-ram", "0"],
+                                     cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("at most 0 B", refused.stderr)
+
     def test_slot_overflow_is_rejected(self) -> None:
         with mock.patch.object(relpack, "OSPI_MODEL_BYTES",
                                len(self.image) - 1):
