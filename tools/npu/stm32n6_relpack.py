@@ -22,6 +22,15 @@ RELOC_CLASS_MASK = 0xF0000000
 RELOC_FLASH_CLASS = 0x20000000
 RELOC_RAM_CLASS = 0x40000000
 LOAD_MODES = ("xip", "copy")
+# LL-ATON memory-pool descriptor fields (AI_RELOC_MPOOL_*).
+MPOOL_TYPE_RELOC, MPOOL_TYPE_COPY, MPOOL_TYPE_RESET = 1, 2, 3
+MPOOL_DTYPE_PARAM, MPOOL_DTYPE_ACTIV, MPOOL_DTYPE_MIXED = 1, 2, 3
+MPOOL_DATTR_WRITE = 2
+# Relocatable pool ids: 0 is the weights, 1 the external activation RAM.
+EXT_RAM_POOL_ID = 1
+# External RAM the firmware can place: the ext part of the PSRAM NPU slot
+# (TIKU_HSPI_NPU_EXT_BYTES, see npu_ext_psram_plan.md).
+DEFAULT_MAX_EXT_RAM = 3 * 1024 * 1024
 
 
 def round8(value: int) -> int:
@@ -42,6 +51,22 @@ def exec_ram_sizes(image: bytes) -> tuple[int, int]:
     return xip, xip + round8(words[4] & mask)
 
 
+def ext_ram_size(image: bytes) -> int:
+    """External RAM the model asks for (rt_ctx.ext_ram_sz), in bytes.
+
+    Mirrors ll_aton_reloc_get_info(): the context sits at data_data plus the
+    offset in header word 25, and ext_ram_sz is its word 8 (after state,
+    file_addr, ram_addr, rom_addr, cbs, c_name, acts_sz and params_sz), rounded
+    up to 8.
+    """
+    mask = 0x0FFFFFFF
+    words = struct.unpack_from("<26I", image, 0)
+    ctx_at = (words[4] & mask) + (words[25] & mask)
+    if ctx_at + 60 > len(image):
+        raise ValueError("ST runtime context exceeds input length")
+    return round8(struct.unpack_from("<I", image, ctx_at + 32)[0])
+
+
 def crc32(data: bytes) -> int:
     """Match tiku_nvm_crc32(): reflected CRC-32, init/final all ones."""
     nib = (
@@ -59,7 +84,11 @@ def crc32(data: bytes) -> int:
 
 
 def validate_pool_targets(image: bytes) -> None:
-    """Reject absolute COPY pools aimed at the read-only OSPI window.
+    """Check the memory-pool descriptor table.
+
+    Rejects absolute COPY pools aimed at the read-only OSPI window, and any
+    relocatable pool but the weights (id 0) and one writable activation pool
+    (id 1, the external RAM), which must agree with rt_ctx.ext_ram_sz.
 
     "COPY pool" is LL-ATON memory-pool type 2 (filled from the image at
     init), unrelated to the XIP/COPY load mode.
@@ -69,6 +98,8 @@ def validate_pool_targets(image: bytes) -> None:
     data_data = words[4] & mask
     params_start = words[11] & mask
     at = data_data + params_start
+    ext_ram = ext_ram_size(image)
+    ext_pool_size = None
     if at > len(image) - 20:
         raise ValueError("ST memory-pool descriptor table exceeds input length")
     for index in range(10):
@@ -77,6 +108,10 @@ def validate_pool_targets(image: bytes) -> None:
             raise ValueError("ST memory-pool descriptor table is unterminated")
         name, flags, foff, dst, size = struct.unpack_from("<5I", image, desc_at)
         if name == 0 and flags == 0:
+            if ext_pool_size is None and ext_ram != 0:
+                raise ValueError(
+                    f"model asks for {ext_ram} B of external RAM but has no "
+                    "external activation pool (relocatable pool id 1)")
             return
         if name == 0 or flags == 0:
             raise ValueError(f"memory-pool {index} has a partial terminator")
@@ -84,12 +119,33 @@ def validate_pool_targets(image: bytes) -> None:
         if name_at >= len(image) or image.find(b"\0", name_at) < 0:
             raise ValueError(f"memory-pool {index} name exceeds input length")
         pool_type = (flags >> 24) & 0xFF
+        dtype = (flags >> 16) & 0xFF
+        attr = (flags >> 8) & 0xFF
         pool_id = flags & 0xFF
-        if pool_type not in (1, 2, 3):
+        if pool_type not in (MPOOL_TYPE_RELOC, MPOOL_TYPE_COPY,
+                             MPOOL_TYPE_RESET):
             raise ValueError(f"memory-pool {index} has unsupported type {pool_type}")
-        if pool_type == 1 and pool_id != 0:
-            raise ValueError("external relocatable memory-pool IDs are unsupported")
-        if pool_type == 2:
+        if pool_type == MPOOL_TYPE_RELOC and pool_id == EXT_RAM_POOL_ID:
+            # Same rules as validate_pool_intervals() in the adapter.
+            if (dtype not in (MPOOL_DTYPE_ACTIV, MPOOL_DTYPE_MIXED) or
+                    not attr & MPOOL_DATTR_WRITE or dst != 0):
+                raise ValueError(
+                    f"external RAM pool {index} must be writable activations "
+                    f"with no fixed address (dtype {dtype}, attr {attr}, "
+                    f"dst 0x{dst:08x})")
+            if ext_pool_size is not None:
+                raise ValueError("more than one external RAM pool (id 1)")
+            ext_pool_size = size
+            span = (size + 31) & ~31
+            if ext_ram == 0 or span > ext_ram:
+                raise ValueError(
+                    f"external RAM pool {index} needs {span} B but the model "
+                    f"asks for {ext_ram} B (rt_ctx.ext_ram_sz)")
+        elif pool_type == MPOOL_TYPE_RELOC and pool_id != 0:
+            raise ValueError(
+                f"relocatable memory-pool ID {pool_id} is unsupported "
+                "(only 0, the weights, and 1, the external RAM)")
+        if pool_type == MPOOL_TYPE_COPY:
             span = (size + 31) & ~31
             in_runtime_ram = (RUNTIME_RAM_BASE <= dst <
                               RUNTIME_RAM_BASE + RUNTIME_RAM_BYTES and
@@ -106,8 +162,10 @@ def validate_pool_targets(image: bytes) -> None:
     raise ValueError("ST memory-pool descriptor table is unterminated")
 
 
-def validate(image: bytes, mode: str = "xip") -> dict[str, int]:
-    """Check the image can be installed in load mode `mode` (xip or copy)."""
+def validate(image: bytes, mode: str = "xip",
+             max_ext_ram: int = DEFAULT_MAX_EXT_RAM) -> dict[str, int]:
+    """Check the image can be installed in load mode `mode` (xip or copy) and
+    asks for no more than `max_ext_ram` bytes of external RAM."""
     if mode not in LOAD_MODES:
         raise ValueError(f"load mode must be one of {LOAD_MODES}")
     if len(image) < HEADER_BYTES:
@@ -155,9 +213,16 @@ def validate(image: bytes, mode: str = "xip") -> dict[str, int]:
     if exec_xip == 0:
         raise ValueError("ST header reports no working RAM (bss_end is 0)")
     validate_pool_targets(image)
+    ext_ram = ext_ram_size(image)
+    if ext_ram > max_ext_ram:
+        raise ValueError(
+            f"model asks for {ext_ram} B of external RAM but at most "
+            f"{max_ext_ram} B is allowed (--max-ext-ram; the firmware's limit "
+            "is TIKU_HSPI_NPU_EXT_BYTES)")
     return {"bytes": len(image), "crc32": crc32(image), "flags": flags,
             "params_offset": params_offset, "exec_ram_xip": exec_xip,
-            "exec_ram_copy": exec_copy}
+            "exec_ram_copy": exec_copy,
+            "ext_ram_bytes": ext_ram}
 
 
 def c_array(image: bytes, symbol: str) -> str:
@@ -181,6 +246,7 @@ def manifest_header(metadata: dict[str, int], name: str) -> str:
             f"#define TIKU_NPU_MODEL_FILE_CRC32 UINT32_C({metadata['crc32']})\n"
             f"#define TIKU_NPU_MODEL_FLAGS UINT32_C({metadata['flags']})\n"
             f"#define TIKU_NPU_MODEL_PARAMS_OFFSET {metadata['params_offset']}U\n"
+            f"#define TIKU_NPU_MODEL_EXT_RAM_BYTES {metadata['ext_ram_bytes']}U\n"
             "#define TIKU_NPU_MODEL_FILE_PARAMS_PTR 0U\n\n"
             "#endif /* TIKU_STM32N6_MODEL_MANIFEST_H_ */\n")
 
@@ -204,9 +270,17 @@ def main() -> int:
                         help="load mode the firmware installs in "
                              "(TIKU_NPU_LOAD_XIP); xip also rejects relocations "
                              "into read-only sections")
+    parser.add_argument("--max-ext-ram", type=lambda value: int(value, 0),
+                        default=DEFAULT_MAX_EXT_RAM, metavar="BYTES",
+                        help="most external activation RAM the model may ask "
+                             "for (default %(default)d, the PSRAM NPU slot's "
+                             "ext part); 0 allows none")
     args = parser.parse_args()
     image = args.input.read_bytes()
-    metadata = validate(image, args.mode)
+    try:
+        metadata = validate(image, args.mode, args.max_ext_ram)
+    except ValueError as err:
+        raise SystemExit(f"{args.input}: {err}")
     name = args.name or args.input.name
     if (pathlib.PurePosixPath(name).name != name or "/" in name or
             "\\" in name or '"' in name or "\0" in name or
@@ -238,7 +312,8 @@ def main() -> int:
         args.c_array.write_text(c_array(image, args.symbol), encoding="utf-8")
     exec_bytes = metadata["exec_ram_" + args.mode]
     print(f"{args.input} -> raw image {raw_destination} "
-          f"({args.mode.upper()}, working RAM {exec_bytes} B)")
+          f"({args.mode.upper()}, working RAM {exec_bytes} B, "
+          f"external RAM {metadata['ext_ram_bytes']} B)")
     return 0
 
 

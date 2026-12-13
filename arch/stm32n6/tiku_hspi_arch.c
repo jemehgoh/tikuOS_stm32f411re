@@ -15,7 +15,8 @@
  * top 1 MB is its own region, TIKU_MPU_REGION_HSPI_NPU, with the same
  * attribute and also execute-never: an XIP-mode Neural-ART model keeps its
  * working RAM (data only) there, and the separate region only marks the
- * slot's extent.  H5:
+ * slot's extent.  With TIKU_NPU_EXT_PSRAM the region also covers the ext
+ * part above it, for the model's external activation RAM.  H5:
  * tiku_hspi_attach(), called at boot, also hands the tier region to the tier
  * allocator as TIKU_MEM_PSRAM.  H6: TIKU_HSPI_FAULT_INJECT (test builds only)
  * forces each kind of init failure, to prove the boot survives with the tier
@@ -929,14 +930,38 @@ tiku_hspi_err_t tiku_hspi_mmap_disable(void) {
     return rc;
 }
 
-int tiku_hspi_npu_slot(uintptr_t *base, size_t *bytes) {
 #if TIKU_HSPI_NPU_BYTES
-    if (base == NULL || bytes == NULL || !hspi_ready || !hspi_mpu_on ||
-        !hspi_mmap || hspi_cache == TIKU_HSPI_CACHE_OFF) {
+/* Both parts of the NPU slot exist only while the driver is ready, the
+ * window is up, and it is cacheable. */
+static int hspi_npu_slot_usable(const uintptr_t *base, const size_t *bytes) {
+    return base != NULL && bytes != NULL && hspi_ready && hspi_mpu_on &&
+           hspi_mmap && hspi_cache != TIKU_HSPI_CACHE_OFF;
+}
+#endif
+
+int tiku_hspi_npu_slot(uintptr_t *base, size_t *bytes) {
+#if TIKU_HSPI_NPU_EXEC_BYTES
+    if (!hspi_npu_slot_usable(base, bytes)) {
         return -1;
     }
     *base = TIKU_HSPI_MMAP_BASE + TIKU_HSPI_NPU_ADDR;
-    *bytes = TIKU_HSPI_NPU_BYTES;
+    *bytes = TIKU_HSPI_NPU_EXEC_BYTES;
+    return 0;
+#else
+    (void)base;
+    (void)bytes;
+    return -1;
+#endif
+}
+
+int tiku_hspi_npu_ext_slot(uintptr_t *base, size_t *bytes) {
+#if TIKU_HSPI_NPU_EXT_BYTES
+    if (!hspi_npu_slot_usable(base, bytes)) {
+        return -1;
+    }
+    *base = TIKU_HSPI_MMAP_BASE + TIKU_HSPI_NPU_ADDR +
+            TIKU_HSPI_NPU_EXEC_BYTES;
+    *bytes = TIKU_HSPI_NPU_EXT_BYTES;
     return 0;
 #else
     (void)base;

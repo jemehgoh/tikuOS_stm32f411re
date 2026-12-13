@@ -13,6 +13,18 @@
  * copied too.  No TN6P envelope, EC blob address, or manual relocation is
  * used.
  *
+ * Placements.  A model's working RAM and its external activation RAM
+ * (relocatable pool id 1, ll_aton_reloc_info.ext_ram_sz) are placed together:
+ *   - TIKU_NPU_EXT_PSRAM build, PSRAM up: working RAM in the PSRAM slot and
+ *     external RAM in the slot's ext part above it; neither takes anything
+ *     from the NPU SRAM reservation.
+ *   - TIKU_NPU_EXEC_PSRAM build, PSRAM up, no ext part or the external RAM
+ *     does not fit it: working RAM in the PSRAM slot, external RAM carved
+ *     from the SRAM reservation.
+ *   - Otherwise (PSRAM down, no slot, or no room): both from the SRAM
+ *     reservation, the working RAM first.
+ * A model that fits none of these fails to bind with TIKU_NPU_ERR_CAPACITY.
+ *
  * XIP and the NOR window.  Model code is reached only from thread context:
  * LL_ATON_RT_RunEpochBlock() (from tiku_npu_run() and the worker),
  * LL_ATON_RT_Init_Network()/DeInit_Network()/Reset_Network(), and the I/O
@@ -104,6 +116,8 @@ typedef struct {
     /* 1 when exec_arena is the PSRAM slot, 0 when it is carved from the NPU
      * SRAM root.  Only meaningful while exec_arena is active. */
     uint8_t exec_in_psram;
+    /* Likewise for ext_arena: 1 when it is the PSRAM slot's ext part. */
+    uint8_t ext_in_psram;
     tiku_llaton_layout_t layout;
     tiku_n6_model_image_t image;
     uintptr_t file_ptr;
@@ -304,6 +318,32 @@ static int exec_psram_slot(uintptr_t *base, size_t *bytes)
 #endif
 }
 
+/* The ext part of the PSRAM slot, for the external activation RAM: the same
+ * conditions as exec_psram_slot() (and the same test seam), plus a build with
+ * TIKU_NPU_EXT_PSRAM. */
+static int ext_psram_slot(uintptr_t *base, size_t *bytes)
+{
+#if TIKU_LLATON_EXEC_PSRAM && TIKU_HSPI_NPU_EXT_BYTES
+#if defined(TIKU_NPU_RESOURCE_TEST_ENABLE) || \
+    defined(TIKU_NPU_POOL_TEST_ENABLE) || \
+    defined(TIKU_NPU_LIFECYCLE_TEST_ENABLE)
+    if (ll_test_exec_placement == TIKU_NPU_LLATON_PLACE_SRAM) {
+        return 0;
+    }
+#endif
+    if (base == NULL || bytes == NULL ||
+        tiku_hspi_npu_ext_slot(base, bytes) != 0 ||
+        *base == 0u || *bytes == 0u || ((*base | *bytes) & 31u) != 0u) {
+        return 0;
+    }
+    return 1;
+#else
+    (void)base;
+    (void)bytes;
+    return 0;
+#endif
+}
+
 static int root_interval(uintptr_t *start, uintptr_t *end)
 {
     const tiku_arena_t *root = tiku_stm32n6_npu_mem_root();
@@ -322,11 +362,12 @@ static int root_interval(uintptr_t *start, uintptr_t *end)
 }
 
 /* exec_in_psram says which extent the working RAM must lie in: the PSRAM slot
- * or the SRAM root.  The ext RAM and fixed pools are always in the root. */
+ * or the SRAM root.  ext_in_psram says the same for the ext RAM: the slot's
+ * ext part or the root.  The fixed pools are always in the root. */
 static int validate_runtime_intervals(const tiku_llaton_layout_t *layout,
                                       uintptr_t exec_addr, size_t exec_size,
                                       uintptr_t ext_addr, size_t ext_size,
-                                      int exec_in_psram)
+                                      int exec_in_psram, int ext_in_psram)
 {
     uintptr_t root_start;
     uintptr_t root_end;
@@ -362,10 +403,22 @@ static int validate_runtime_intervals(const tiku_llaton_layout_t *layout,
     exec_end = exec_addr + (uintptr_t)exec_span;
 
     if (ext_size != 0u) {
+        uintptr_t ext_lo = root_start;
+        uintptr_t ext_hi = root_end;
+
+        if (ext_in_psram) {
+            size_t ext_slot_bytes;
+
+            if (!ext_psram_slot(&ext_lo, &ext_slot_bytes) ||
+                ext_slot_bytes > (size_t)(UINTPTR_MAX - ext_lo)) {
+                return TIKU_NPU_ERR_CAPACITY;
+            }
+            ext_hi = ext_lo + (uintptr_t)ext_slot_bytes;
+        }
         if (ext_addr == 0u ||
             !round_up_size(ext_size, 32u, &ext_span) ||
-            ext_addr < root_start || ext_addr > root_end ||
-            ext_span > (size_t)(root_end - ext_addr)) {
+            ext_addr < ext_lo || ext_addr > ext_hi ||
+            ext_span > (size_t)(ext_hi - ext_addr)) {
             return TIKU_NPU_ERR_CAPACITY;
         }
         ext_end = ext_addr + (uintptr_t)ext_span;
@@ -386,14 +439,17 @@ static int validate_runtime_intervals(const tiku_llaton_layout_t *layout,
     return TIKU_NPU_OK;
 }
 
-/* The whole allocation plan for one placement of the working RAM.  In the
- * SRAM root the working RAM comes first, then the ext RAM, then the fixed
- * pools at their own addresses.  In the PSRAM slot the working RAM takes
- * nothing from the root, so the ext RAM starts at its base and the fixed pools
- * may start there too. */
+/* The whole allocation plan for one placement of the working RAM and the ext
+ * RAM.  In the SRAM root the working RAM comes first, then the ext RAM, then
+ * the fixed pools at their own addresses.  In the PSRAM slot the working RAM
+ * takes nothing from the root, so the ext RAM (if it is in the root too)
+ * starts at its base and the fixed pools may start there too.  With the ext
+ * RAM in the slot's ext part it takes nothing from the root either, and the
+ * fixed pools may start at the root's base.  The ext RAM goes in PSRAM only
+ * together with the working RAM. */
 static int validate_dynamic_plan(const tiku_llaton_layout_t *layout,
                                  const ll_aton_reloc_info *rt, uint32_t mode,
-                                 int exec_in_psram)
+                                 int exec_in_psram, int ext_in_psram)
 {
     uintptr_t root_start;
     uintptr_t root_end;
@@ -405,6 +461,9 @@ static int validate_dynamic_plan(const tiku_llaton_layout_t *layout,
     uint32_t exec_bytes = exec_ram_bytes(rt, mode);
     int rc;
 
+    if (ext_in_psram && !exec_in_psram) {
+        return TIKU_NPU_ERR_ARGUMENT;
+    }
     if (layout == NULL || rt == NULL || exec_bytes == 0u ||
         !root_interval(&root_start, &root_end) ||
         !round_up_size((size_t)exec_bytes, 32u, &exec_span)) {
@@ -426,17 +485,29 @@ static int validate_dynamic_plan(const tiku_llaton_layout_t *layout,
         cursor = root_start + (uintptr_t)exec_span;
     }
     if (rt->ext_ram_sz != 0u) {
-        ext_addr = cursor;
         if (!round_up_size((size_t)rt->ext_ram_sz, 32u, &ext_span)) {
             return TIKU_NPU_ERR_CAPACITY;
+        }
+        if (ext_in_psram) {
+            size_t ext_slot_bytes;
+
+            if (!ext_psram_slot(&ext_addr, &ext_slot_bytes) ||
+                ext_span > ext_slot_bytes) {
+                return TIKU_NPU_ERR_CAPACITY;
+            }
+        } else {
+            ext_addr = cursor;
         }
     }
     rc = validate_runtime_intervals(layout, exec_addr,
                                     (size_t)exec_bytes, ext_addr,
-                                    (size_t)rt->ext_ram_sz, exec_in_psram);
+                                    (size_t)rt->ext_ram_sz, exec_in_psram,
+                                    ext_in_psram);
     if (rc != TIKU_NPU_OK) return rc;
 
-    cursor += (uintptr_t)ext_span;
+    if (!ext_in_psram) {
+        cursor += (uintptr_t)ext_span;
+    }
     for (unsigned i = 0u; i < layout->fixed_count; i++) {
         if (layout->fixed[i].start < cursor) {
             return TIKU_NPU_ERR_ARGUMENT;
@@ -449,32 +520,55 @@ static int validate_dynamic_plan(const tiku_llaton_layout_t *layout,
     return TIKU_NPU_OK;
 }
 
-/* Decide where the working RAM goes and check the whole plan for it: the PSRAM
- * slot when this build has one, the driver has it up and the plan fits there,
- * otherwise the NPU SRAM root.  *exec_in_psram (optional) receives the choice.
- * Load repeats this, so a slot that went away since bind is noticed. */
+/* Decide where the working RAM and the ext RAM go and check the whole plan
+ * for it, best first: both in the PSRAM slot (the ext RAM in its ext part),
+ * the working RAM there and the ext RAM in the NPU SRAM root, then both in the
+ * root.  A placement is tried only when this build has the slot part, the
+ * driver has it up and the plan fits.  *exec_in_psram and *ext_in_psram
+ * (optional) receive the choice.  Load repeats this, so a slot that went away
+ * since bind is noticed. */
 static int plan_exec_placement(const tiku_llaton_layout_t *layout,
                                const ll_aton_reloc_info *rt, uint32_t mode,
-                               int *exec_in_psram)
+                               int *exec_in_psram, int *ext_in_psram)
 {
     uintptr_t slot_base;
     size_t slot_bytes;
     int slot_up = exec_psram_slot(&slot_base, &slot_bytes);
+    uintptr_t ext_base = 0u;
+    size_t ext_bytes = 0u;
+    int ext_slot_up = ext_psram_slot(&ext_base, &ext_bytes);
     int rc;
 
+    if (!ext_slot_up) ext_bytes = 0u;
     if (slot_up) {
-        rc = validate_dynamic_plan(layout, rt, mode, 1);
+        if (ext_slot_up && rt != NULL && rt->ext_ram_sz != 0u) {
+            rc = validate_dynamic_plan(layout, rt, mode, 1, 1);
+            if (rc == TIKU_NPU_OK) {
+                if (exec_in_psram != NULL) *exec_in_psram = 1;
+                if (ext_in_psram != NULL) *ext_in_psram = 1;
+                return rc;
+            }
+        }
+        rc = validate_dynamic_plan(layout, rt, mode, 1, 0);
         if (rc == TIKU_NPU_OK) {
             if (exec_in_psram != NULL) *exec_in_psram = 1;
+            if (ext_in_psram != NULL) *ext_in_psram = 0;
             return rc;
         }
     }
     if (exec_in_psram != NULL) *exec_in_psram = 0;
-    rc = validate_dynamic_plan(layout, rt, mode, 0);
+    if (ext_in_psram != NULL) *ext_in_psram = 0;
+    rc = validate_dynamic_plan(layout, rt, mode, 0, 0);
 #if TIKU_LLATON_EXEC_PSRAM
     if (rc != TIKU_NPU_OK) {
         TIKU_PRINTF("npu: no room for exec RAM (psram slot %s, sram plan "
                     "failed with %d)\n", slot_up ? "too small" : "down", rc);
+        if (rt != NULL && rt->ext_ram_sz != 0u) {
+            TIKU_PRINTF("npu: ext RAM %lu B does not fit (psram ext slot "
+                        "%lu B, %s)\n", (unsigned long)rt->ext_ram_sz,
+                        (unsigned long)ext_bytes,
+                        ext_slot_up ? "up" : "down");
+        }
     }
 #endif
     return rc;
@@ -987,7 +1081,7 @@ static int validate_pool_intervals(
     }
     if (layout != NULL) {
         sort_fixed_intervals(layout);
-        return plan_exec_placement(layout, rt, mode, NULL);
+        return plan_exec_placement(layout, rt, mode, NULL, NULL);
     }
     return TIKU_NPU_OK;
 }
@@ -1182,6 +1276,7 @@ static int release_runtime_resources(void)
     memset(&ll_state.ext_arena, 0, sizeof(ll_state.ext_arena));
     memset(&ll_state.exec_arena, 0, sizeof(ll_state.exec_arena));
     ll_state.exec_in_psram = 0u;
+    ll_state.ext_in_psram = 0u;
     memset(&ll_state.config, 0, sizeof(ll_state.config));
     return TIKU_MEM_OK;
 }
@@ -1198,6 +1293,7 @@ static int reserve_runtime_resources(void)
 {
     int rc;
     int exec_in_psram = 0;
+    int ext_in_psram = 0;
     uintptr_t ext_addr = 0u;
     const uint32_t exec_bytes =
         exec_ram_bytes(&ll_state.info, ll_state.load_mode);
@@ -1215,7 +1311,8 @@ static int reserve_runtime_resources(void)
      * allocation transaction safe for test seams and stale-state failures,
      * and fixes where the working RAM goes for this load. */
     rc = plan_exec_placement(&ll_state.layout, &ll_state.info,
-                             ll_state.load_mode, &exec_in_psram);
+                             ll_state.load_mode, &exec_in_psram,
+                             &ext_in_psram);
     if (rc != TIKU_NPU_OK) return rc;
     if (tiku_stm32n6_npu_mem_reset() != TIKU_MEM_OK) {
         return TIKU_NPU_ERR_STATE;
@@ -1228,6 +1325,7 @@ static int reserve_runtime_resources(void)
     memset(ll_state.fixed_arenas, 0, sizeof(ll_state.fixed_arenas));
     ll_state.fixed_arena_count = 0u;
     ll_state.exec_in_psram = 0u;
+    ll_state.ext_in_psram = 0u;
     memset(&ll_state.config, 0, sizeof(ll_state.config));
 
     /* LL-ATON requires the working RAM base to be 8-byte aligned.  The
@@ -1290,8 +1388,20 @@ static int reserve_runtime_resources(void)
             ll_state.info.ext_ram_sz) {
             return rollback_runtime_resources(TIKU_NPU_ERR_CAPACITY);
         }
-        backing = tiku_stm32n6_npu_mem_alloc(
-            (tiku_mem_arch_size_t)ll_state.info.ext_ram_sz, 32u);
+        if (ext_in_psram) {
+            /* The ext part of the PSRAM slot: nothing is taken from the
+             * root, as with the working RAM. */
+            uintptr_t ext_slot_base;
+            size_t ext_slot_bytes;
+
+            if (!ext_psram_slot(&ext_slot_base, &ext_slot_bytes)) {
+                return rollback_runtime_resources(TIKU_NPU_ERR_STATE);
+            }
+            backing = (void *)ext_slot_base;
+        } else {
+            backing = tiku_stm32n6_npu_mem_alloc(
+                (tiku_mem_arch_size_t)ll_state.info.ext_ram_sz, 32u);
+        }
         if (backing == NULL ||
             tiku_arena_create_raw(
                 &ll_state.ext_arena, (uint8_t *)backing,
@@ -1299,6 +1409,7 @@ static int reserve_runtime_resources(void)
                 TIKU_MEM_OK) {
             return rollback_runtime_resources(TIKU_NPU_ERR_CAPACITY);
         }
+        ll_state.ext_in_psram = (uint8_t)(ext_in_psram != 0);
         ext_addr = (uintptr_t)ll_state.ext_arena.buf;
     }
 #if defined(TIKU_NPU_LIFECYCLE_TEST_ENABLE)
@@ -1311,7 +1422,7 @@ static int reserve_runtime_resources(void)
                                     (size_t)exec_bytes,
                                     ext_addr,
                                     (size_t)ll_state.info.ext_ram_sz,
-                                    exec_in_psram);
+                                    exec_in_psram, ext_in_psram);
     if (rc != TIKU_NPU_OK) {
         return rollback_runtime_resources(rc);
     }
@@ -1581,6 +1692,12 @@ int tiku_npu_model_load(tiku_npu_model_t *model)
                 (unsigned long)ll_state.config.exec_ram_size,
                 ll_state.exec_in_psram ? "psram" : "sram",
                 (unsigned long)ll_state.config.exec_ram_addr);
+    if (ll_state.config.ext_ram_size != 0u) {
+        TIKU_PRINTF("npu: ext RAM %lu B in %s @0x%08lx\n",
+                    (unsigned long)ll_state.config.ext_ram_size,
+                    ll_state.ext_in_psram ? "psram" : "sram",
+                    (unsigned long)ll_state.config.ext_ram_addr);
+    }
 #endif
     memset(&ll_state.instance, 0, sizeof(ll_state.instance));
 
@@ -1616,8 +1733,11 @@ int tiku_npu_model_load(tiku_npu_model_t *model)
     tiku_stm32n6_dcache_clean(ll_state.exec_arena.buf,
                               ll_state.exec_arena.capacity);
     if (ll_state.ext_arena.active) {
-        tiku_stm32n6_dcache_clean(ll_state.ext_arena.buf,
-                                  ll_state.ext_arena.capacity);
+        /* Nothing the CPU wrote should be dirty here, and it never reads the
+         * ext RAM; invalidating as well keeps a stale line from hiding what
+         * the NPU writes there from a later debug dump. */
+        tiku_stm32n6_dcache_clean_invalidate(ll_state.ext_arena.buf,
+                                             ll_state.ext_arena.capacity);
     }
 #if defined(TIKU_NPU_LIFECYCLE_TEST_ENABLE)
     if (ll_test_load_failure == TIKU_NPU_LIFECYCLE_FAIL_AFTER_INIT) {
@@ -1740,6 +1860,14 @@ int tiku_npu_llaton_test_exec_psram_available(void)
     return exec_psram_slot(&base, &bytes);
 }
 
+int tiku_npu_llaton_test_ext_psram_available(void)
+{
+    uintptr_t base;
+    size_t bytes;
+
+    return ext_psram_slot(&base, &bytes);
+}
+
 int tiku_npu_llaton_test_release_resources(void)
 {
     int rc;
@@ -1769,6 +1897,7 @@ int tiku_npu_llaton_test_get_resource_trace(
     out->ext_addr = ll_state.config.ext_ram_addr;
     out->exec_active = ll_state.exec_arena.active;
     out->exec_in_psram = ll_state.exec_in_psram;
+    out->ext_in_psram = ll_state.ext_in_psram;
     out->ext_active = ll_state.ext_arena.active;
     out->fixed_count = ll_state.fixed_arena_count;
     for (unsigned i = 0u; i < ll_state.fixed_arena_count; i++) {
@@ -1875,6 +2004,7 @@ int tiku_npu_llaton_test_get_lifecycle_trace(
     out->runtime_initialized = ll_runtime_initialized;
     out->exec_active = ll_state.exec_arena.active;
     out->exec_in_psram = ll_state.exec_in_psram;
+    out->ext_in_psram = ll_state.ext_in_psram;
     out->ext_active = ll_state.ext_arena.active;
     out->fixed_count = ll_state.fixed_arena_count;
     for (unsigned i = 0u; i < ll_state.fixed_arena_count; i++) {
