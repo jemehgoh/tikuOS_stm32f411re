@@ -1695,4 +1695,261 @@
 #define STM32N6_NSACR_CP1011_POS    10U
 #define STM32N6_NSACR_CP1011_MSK    (3UL << STM32N6_NSACR_CP1011_POS)
 
+/* ETH1: Synopsys Ethernet QoS MAC, RGMII on the STM32N6570-DK.  Offsets and
+ * bits are from CMSIS stm32n657xx.h (ETH_TypeDef, RCC_*, GPIO_TypeDef) and ST's
+ * stm32n6xx_ll_rcc.h / stm32n6xx_hal_rif.h; eth_udp_plan.md section 2 and 6.2
+ * cite RM0486 for the same values. */
+#define STM32N6_ETH1_BASE_S         0x58036000UL   /* secure alias */
+#define STM32N6_ETH1_BASE_NS        0x48036000UL   /* non-secure alias */
+#define STM32N6_ETH1_MACCR          0x000U
+#define STM32N6_ETH1_MACMDIOAR      0x200U
+#define STM32N6_ETH1_MACMDIODR      0x204U
+#define STM32N6_ETH1_DMAMR          0x1000U
+#define STM32N6_ETH1_DMAMR_SWR      (1UL << 0)     /* MAC software reset; self-clearing */
+
+/* MACCR: link speed and duplex.  PS=1 selects 10/100, 0 selects 1000;
+ * FES (with PS=1) picks 100 over 10.  Leave TE/RE clear until the DMA is up. */
+#define STM32N6_ETH1_MACCR_PS       (1UL << 15)
+#define STM32N6_ETH1_MACCR_FES      (1UL << 14)
+#define STM32N6_ETH1_MACCR_DM       (1UL << 13)
+#define STM32N6_ETH1_MACCR_TE       (1UL << 1)
+#define STM32N6_ETH1_MACCR_RE       (1UL << 0)
+
+/* MACMDIOAR: PA phy address [25:21], RDA register [20:16], CR MDC range
+ * [11:8], GOC [3:2] (01 write, 11 read), GB busy / go.  CR codes: 0 hclk/42,
+ * 1 /62, 2 /16, 3 /26, 4 /102, 5 /124, 6 /204, 7 /324; 8..15 are the above-
+ * IEEE-range /4../18 settings.  Pick the code that keeps MDC at or below
+ * 2.5 MHz for the actual eth_hclk. */
+#define STM32N6_ETH1_MDIO_PA_POS    21U
+#define STM32N6_ETH1_MDIO_RDA_POS   16U
+#define STM32N6_ETH1_MDIO_CR_POS    8U
+#define STM32N6_ETH1_MDIO_CR_MSK    (0xFUL << 8)
+#define STM32N6_ETH1_MDIO_GOC_WRITE (1UL << 2)
+#define STM32N6_ETH1_MDIO_GOC_READ  (3UL << 2)
+#define STM32N6_ETH1_MDIO_GB        (1UL << 0)
+#define STM32N6_ETH1_MDIODR_GD_MSK  0xFFFFUL
+
+/* ETH1 MAC registers beyond MDIO (CMSIS stm32n657xx.h ETH_TypeDef offsets).
+ * MACA0HR/LR hold the station address: LR is bytes 0..3 (byte 0 in bits 7:0),
+ * HR is bytes 4..5 in bits 15:0, and HR bit 31 is the address-enable bit. */
+#define STM32N6_ETH1_MACECR         0x004U
+#define STM32N6_ETH1_MACPFR         0x008U
+#define STM32N6_ETH1_MACQ0TXFCR     0x070U
+#define STM32N6_ETH1_MACRXQC0R      0x0A0U
+#define STM32N6_ETH1_MACRXTXSR      0x0B8U
+#define STM32N6_ETH1_MAC1USTCR      0x0DCU
+#define STM32N6_ETH1_MACPHYCSR      0x0F8U
+#define STM32N6_ETH1_MACA0HR        0x300U
+#define STM32N6_ETH1_MACA0LR        0x304U
+#define STM32N6_ETH1_MACA0HR_AE     (1UL << 31)
+#define STM32N6_ETH1_MACCR_ACS      (1UL << 20)   /* automatic pad / CRC strip, receive */
+#define STM32N6_ETH1_MACCR_CST      (1UL << 21)   /* CRC stripping for Type frames */
+#define STM32N6_ETH1_MACCR_IPC      (1UL << 27)   /* receive checksum offload */
+
+/* MMC counters (read-only, wrap at 32 bits); the CMSIS header names only
+ * these on the transmit side. */
+#define STM32N6_ETH1_MMCCR          0x700U
+#define STM32N6_ETH1_MMCTSCGPR      0x74CU        /* single-collision good packets */
+#define STM32N6_ETH1_MMCTMCGPR      0x750U        /* multi-collision good packets */
+#define STM32N6_ETH1_MMCTPCGR       0x768U        /* transmitted good packets */
+
+/* MTL: MTLOMR is common, queue 0 sits at 0xD00.  The CMSIS MTL_QUEUE struct
+ * strides 0x44 rather than the documented 0x40, so offsets here are the ones
+ * in its comments.  TXQEN: 0b10 enables the queue (ST sets ETH_TX_QUEUE_ENABLED). */
+#define STM32N6_ETH1_MTLOMR         0xC00U
+#define STM32N6_ETH1_MTLRXQDMAMR    0xC30U
+#define STM32N6_ETH1_MTLTXQ0OMR     0xD00U
+#define STM32N6_ETH1_MTLTXQ0UR      0xD04U        /* underflow packet counter */
+#define STM32N6_ETH1_MTLTXQ0DR      0xD08U        /* debug: queue and FIFO state */
+#define STM32N6_ETH1_MTLTXQOMR_FTQ     (1UL << 0)     /* flush; self-clearing */
+#define STM32N6_ETH1_MTLTXQOMR_TSF     (1UL << 1)     /* store and forward */
+#define STM32N6_ETH1_MTLTXQOMR_TXQEN   (2UL << 2)
+#define STM32N6_ETH1_MTLTXQOMR_TXQEN_MSK (3UL << 2)
+#define STM32N6_ETH1_MTLTXQOMR_TQS_POS 16U
+#define STM32N6_ETH1_MTLTXQOMR_TQS_MSK (0x1FUL << 16)
+
+/* DMA, common (offsets from the CMSIS comments). */
+#define STM32N6_ETH1_DMASBMR        0x1004U
+#define STM32N6_ETH1_DMAISR         0x1008U
+#define STM32N6_ETH1_DMADSR         0x100CU
+#define STM32N6_ETH1_DMASBMR_FB     (1UL << 0)     /* fixed burst */
+#define STM32N6_ETH1_DMASBMR_AAL    (1UL << 12)    /* address-aligned beats */
+#define STM32N6_ETH1_DMASBMR_BLEN4  (1UL << 1)     /* AXI burst length up to 4 */
+#define STM32N6_ETH1_DMASBMR_RD_OSR3 (3UL << 16)   /* outstanding read requests, ST's value */
+#define STM32N6_ETH1_DMASBMR_WR_OSR3 (3UL << 24)   /* outstanding write requests, ST's value */
+
+/* DMA channel 0. */
+#define STM32N6_ETH1_DMACCR         0x1100U
+#define STM32N6_ETH1_DMACTXCR       0x1104U
+#define STM32N6_ETH1_DMACRXCR       0x1108U
+#define STM32N6_ETH1_DMACTXDLAR     0x1114U       /* Tx ring base address */
+#define STM32N6_ETH1_DMACRXDLAR     0x111CU
+#define STM32N6_ETH1_DMACTXDTPR     0x1120U       /* Tx tail pointer; a write wakes the DMA */
+#define STM32N6_ETH1_DMACRXDTPR     0x1128U
+#define STM32N6_ETH1_DMACTXRLR      0x112CU       /* Tx ring length minus one */
+#define STM32N6_ETH1_DMACRXRLR      0x1130U
+#define STM32N6_ETH1_DMACIER        0x1134U
+#define STM32N6_ETH1_DMACCATXDR     0x1144U       /* descriptor the DMA is working on */
+#define STM32N6_ETH1_DMACCATXBR     0x1154U       /* buffer the DMA is reading */
+#define STM32N6_ETH1_DMACSR         0x1160U
+#define STM32N6_ETH1_DMACMFCR       0x1164U
+#define STM32N6_ETH1_DMACTXCR_ST    (1UL << 0)     /* start Tx DMA */
+#define STM32N6_ETH1_DMACTXCR_OSF   (1UL << 4)     /* operate on second frame */
+#define STM32N6_ETH1_DMACTXCR_TXPBL_POS 16U
+#define STM32N6_ETH1_DMACTXCR_TXPBL_MSK (0x3FUL << 16)
+#define STM32N6_ETH1_DMACTXCR_TXPBL_32 (32UL << 16)
+#define STM32N6_ETH1_MTLTXQOMR_TQS_2K  (7UL << 16)   /* 2048-byte queue (TQS = size / 256 - 1) */
+/* DMACSR: write 1 to clear the status bits. */
+#define STM32N6_ETH1_DMACSR_TI      (1UL << 0)     /* transmit complete */
+#define STM32N6_ETH1_DMACSR_TPS     (1UL << 1)     /* transmit process stopped */
+#define STM32N6_ETH1_DMACSR_TBU     (1UL << 2)     /* transmit buffer unavailable */
+#define STM32N6_ETH1_DMACSR_FBE     (1UL << 12)    /* fatal bus error */
+#define STM32N6_ETH1_DMACSR_AIS     (1UL << 14)    /* abnormal interrupt summary */
+#define STM32N6_ETH1_DMACSR_TEB_MSK (7UL << 16)    /* bus error source, with FBE */
+
+/* Receive side.  MACRXQC0R.RXQ0EN: 0b10 enables queue 0 for generic traffic.
+ * MTLRXQ0OMR: RSF store-and-forward, RQS queue size as size / 256 - 1. */
+#define STM32N6_ETH1_MACRXQC0R_RXQ0EN_GT  (2UL << 0)
+#define STM32N6_ETH1_MACRXQC0R_RXQ0EN_MSK (3UL << 0)
+#define STM32N6_ETH1_MTLRXQ0OMR     0xD30U
+#define STM32N6_ETH1_MTLRXQ0MPOCR   0xD34U        /* missed-packet and overflow counters */
+#define STM32N6_ETH1_MTLRXQOMR_RSF  (1UL << 5)
+#define STM32N6_ETH1_MTLRXQOMR_RQS_4K (15UL << 20)
+#define STM32N6_ETH1_DMACRXCR_SR    (1UL << 0)     /* start Rx DMA */
+#define STM32N6_ETH1_DMACRXCR_RBSZ_POS 1U          /* Rx buffer size in bytes, [14:1] */
+#define STM32N6_ETH1_DMACRXCR_RBSZ_MSK (0x3FFFUL << 1)
+#define STM32N6_ETH1_DMACRXCR_RXPBL_MSK (0x3FUL << 16)
+#define STM32N6_ETH1_DMACRXCR_RXPBL_32 (32UL << 16)
+#define STM32N6_ETH1_DMACSR_RI      (1UL << 6)     /* receive complete */
+#define STM32N6_ETH1_DMACSR_RBU     (1UL << 7)     /* receive buffer unavailable */
+#define STM32N6_ETH1_DMACSR_RPS     (1UL << 8)     /* receive process stopped */
+
+/* Receive descriptor, read format (software to DMA): word 0 is the buffer
+ * address, word 3 holds OWN and BUF1V.  Write-back (DMA to software): word 3
+ * holds status and the packet length. */
+#define STM32N6_ETH1_RDES3_OWN      (1UL << 31)
+#define STM32N6_ETH1_RDES3_IOC      (1UL << 30)    /* interrupt on completion */
+#define STM32N6_ETH1_RDES3_BUF1V    (1UL << 24)    /* buffer 1 address is valid */
+#define STM32N6_ETH1_RDES3_CTXT     (1UL << 30)    /* write-back: context descriptor */
+#define STM32N6_ETH1_RDES3_FD       (1UL << 29)
+#define STM32N6_ETH1_RDES3_LD       (1UL << 28)
+#define STM32N6_ETH1_RDES3_CE       (1UL << 24)    /* write-back: CRC error */
+#define STM32N6_ETH1_RDES3_OE       (1UL << 21)    /* overflow */
+#define STM32N6_ETH1_RDES3_RE       (1UL << 20)    /* receive error */
+#define STM32N6_ETH1_RDES3_ES       (1UL << 15)    /* error summary */
+#define STM32N6_ETH1_RDES3_PL_MSK   0x7FFFUL       /* packet length, bytes */
+
+/* Timestamping.  The system time counts nanoseconds (TSCTRLSSR = 1: digital
+ * rollover) in MACSTSR seconds and MACSTNR nanoseconds, advanced by SSINC
+ * (MACSSIR bits 23:16) nanoseconds per ck_ker_eth1ptp cycle in the coarse
+ * update mode.  TSENALL stamps every received frame; the stamp comes in a
+ * context descriptor after the frame's own descriptor. */
+#define STM32N6_ETH1_MACTSCR        0xB00U
+#define STM32N6_ETH1_MACSSIR        0xB04U
+#define STM32N6_ETH1_MACSTSR        0xB08U
+#define STM32N6_ETH1_MACSTNR        0xB0CU
+#define STM32N6_ETH1_MACSTSUR       0xB10U
+#define STM32N6_ETH1_MACSTNUR       0xB14U
+#define STM32N6_ETH1_MACTSCR_TSENA    (1UL << 0)
+#define STM32N6_ETH1_MACTSCR_TSCFUPDT (1UL << 1)   /* fine update mode */
+#define STM32N6_ETH1_MACTSCR_TSINIT   (1UL << 2)   /* load the time from MACSTSUR/NUR; self-clearing */
+#define STM32N6_ETH1_MACTSCR_TSENALL  (1UL << 8)
+#define STM32N6_ETH1_MACTSCR_TSCTRLSSR (1UL << 9)
+#define STM32N6_ETH1_MACSSIR_SSINC_POS 16U
+#define STM32N6_ETH1_TDES3_TTSS     (1UL << 17)    /* write-back: timestamp is in words 0 (ns) and 1 (s) */
+#define STM32N6_ETH1_RDES1_TD       (1UL << 15)    /* write-back: timestamp dropped */
+#define STM32N6_ETH1_RDES1_TSA      (1UL << 14)    /* write-back: timestamp in the next (context) descriptor */
+
+/* Transmit descriptor, four words, normal (read) format as ST's HAL writes
+ * it.  Words 0 and 1 are the buffer 1 and buffer 2 addresses, word 2 the
+ * lengths, word 3 the control and owner bits.  Descriptors are 16 bytes and
+ * the ring base must be 8-byte aligned (AXI is 64 bit). */
+#define STM32N6_ETH1_TDES2_IOC      (1UL << 31)    /* interrupt on completion */
+#define STM32N6_ETH1_TDES2_TTSE     (1UL << 30)    /* transmit timestamp enable */
+#define STM32N6_ETH1_TDES2_B1L_MSK  0x3FFFUL       /* buffer 1 length */
+#define STM32N6_ETH1_TDES3_OWN      (1UL << 31)    /* set by software, cleared by the DMA */
+#define STM32N6_ETH1_TDES3_CTXT     (1UL << 30)    /* context descriptor */
+#define STM32N6_ETH1_TDES3_FD       (1UL << 29)    /* first descriptor of the frame */
+#define STM32N6_ETH1_TDES3_LD       (1UL << 28)    /* last descriptor of the frame */
+#define STM32N6_ETH1_TDES3_CPC_CRCPAD (0UL << 26)  /* insert CRC and pad short frames */
+#define STM32N6_ETH1_TDES3_CPC_CRC    (1UL << 26)  /* insert CRC, no padding */
+#define STM32N6_ETH1_TDES3_CPC_NONE   (2UL << 26)  /* no CRC, no padding */
+#define STM32N6_ETH1_TDES3_FL_MSK   0x7FFFUL       /* frame length, bytes */
+/* Write-back (the DMA overwrites word 3 once it is done with the frame). */
+#define STM32N6_ETH1_TDES3_ES       (1UL << 15)    /* error summary */
+#define STM32N6_ETH1_TDES3_JT       (1UL << 14)    /* jabber timeout */
+#define STM32N6_ETH1_TDES3_FF       (1UL << 13)    /* frame flushed */
+#define STM32N6_ETH1_TDES3_LCA      (1UL << 11)    /* loss of carrier */
+#define STM32N6_ETH1_TDES3_NC       (1UL << 10)    /* no carrier */
+#define STM32N6_ETH1_TDES3_LCO      (1UL << 9)     /* late collision */
+#define STM32N6_ETH1_TDES3_EC       (1UL << 8)     /* excessive collision */
+#define STM32N6_ETH1_TDES3_ED       (1UL << 3)     /* excessive deferral */
+#define STM32N6_ETH1_TDES3_UF       (1UL << 2)     /* underflow */
+
+/* RCC: kernel clock, interface select, 125 MHz transmit clock, PTP clock. */
+#define STM32N6_RCC_CCIPR2          (STM32N6_RCC_BASE + 0x148U)
+#define STM32N6_RCC_CCIPR2_ETH1PTPSEL_POS    0U
+#define STM32N6_RCC_CCIPR2_ETH1PTPSEL_MSK    (3UL << 0)
+#define STM32N6_RCC_CCIPR2_ETH1PTPDIV_POS    4U
+#define STM32N6_RCC_CCIPR2_ETH1PTPDIV_MSK    (0xFUL << 4)
+#define STM32N6_RCC_CCIPR2_ETH1CLKSEL_POS    12U
+#define STM32N6_RCC_CCIPR2_ETH1CLKSEL_MSK    (3UL << 12)
+#define STM32N6_RCC_CCIPR2_ETH1CLKSEL_HCLK   (0UL << 12)
+#define STM32N6_RCC_CCIPR2_ETH1CLKSEL_CLKP   (1UL << 12)  /* per_ck */
+#define STM32N6_RCC_CCIPR2_ETH1CLKSEL_IC12   (2UL << 12)
+#define STM32N6_RCC_CCIPR2_ETH1CLKSEL_HSE    (3UL << 12)
+#define STM32N6_RCC_CCIPR2_ETH1SEL_POS       16U
+#define STM32N6_RCC_CCIPR2_ETH1SEL_MSK       (7UL << 16)
+#define STM32N6_RCC_CCIPR2_ETH1SEL_MII       (0UL << 16)
+#define STM32N6_RCC_CCIPR2_ETH1SEL_RGMII     (1UL << 16)
+#define STM32N6_RCC_CCIPR2_ETH1SEL_RMII      (4UL << 16)
+#define STM32N6_RCC_CCIPR2_ETH1REFCLKSEL     (1UL << 20)  /* RMII: 1 = MCU makes the 50 MHz ref */
+#define STM32N6_RCC_CCIPR2_ETH1GTXCLKSEL     (1UL << 24)  /* RGMII: 0 = CLK125 pin, 1 = internal */
+
+#define STM32N6_RCC_AHB5RSTR_ETH1   (1UL << 25)
+#define STM32N6_RCC_AHB5ENR_ETH1MAC (1UL << 22)
+#define STM32N6_RCC_AHB5ENR_ETH1TX  (1UL << 23)
+#define STM32N6_RCC_AHB5ENR_ETH1RX  (1UL << 24)
+#define STM32N6_RCC_AHB5ENR_ETH1    (1UL << 25)
+#define STM32N6_RCC_AHB5ENR_ETH1_ALL (STM32N6_RCC_AHB5ENR_ETH1MAC | \
+                                      STM32N6_RCC_AHB5ENR_ETH1TX | \
+                                      STM32N6_RCC_AHB5ENR_ETH1RX | \
+                                      STM32N6_RCC_AHB5ENR_ETH1)
+
+/* RIFSC: ETH1 is RISC register 1, bit 28 (ST's RIF_RISC_PERIPH_INDEX_ETH1) and
+ * bus master RIMU 6 (RIF_MASTER_INDEX_ETH1), so its attributes are
+ * STM32N6_RIFSC_RIMC_ATTR(6).  SECCFGR1/PRIVCFGR1 follow the 4-byte stride of
+ * registers 0, 2 and 3 above. */
+#define STM32N6_RIFSC_RISC_SECCFGR1   (STM32N6_RIFSC_BASE + 0x014U)
+#define STM32N6_RIFSC_RISC_PRIVCFGR1  (STM32N6_RIFSC_BASE + 0x034U)
+#define STM32N6_RIFSC_ETH1_BIT        (1UL << 28)
+#define STM32N6_RIFSC_RIMC_ETH1       6U
+
+/* GPIO pad delay (DELAYR) and retime (ADVCFGR) registers, one 32-bit register
+ * per half port: index 0 is pins 0..7, index 1 pins 8..15.  Per pin: DELAYR
+ * has a 4-bit delay at bit 4*(pin%8); ADVCFGR has a 4-bit field with DLYPATH
+ * bit 0, DE bit 1, INVCLK bit 2, RET bit 3. */
+#define STM32N6_GPIO_DELAYR(p, h)   (STM32N6_GPIO_BASE(p) + 0x40U + 4U * (h))
+#define STM32N6_GPIO_ADVCFGR(p, h)  (STM32N6_GPIO_BASE(p) + 0x48U + 4U * (h))
+#define STM32N6_GPIO_ADVCFGR_DLYPATH 0x1UL
+#define STM32N6_GPIO_ADVCFGR_DE      0x2UL
+#define STM32N6_GPIO_ADVCFGR_INVCLK  0x4UL
+#define STM32N6_GPIO_ADVCFGR_RET     0x8UL
+
+/* SYSCFG (secure alias, APB4 + 0x8000): the I/O compensation cell of the pads
+ * supplied by VDD, which include the RGMII pins on ports D, F and G.  CS=1
+ * takes the cell's codes from RANSRC / RAPSRC and EN=0 leaves the cell off;
+ * ST's startup code writes 0x287 (RANSRC 7, RAPSRC 8, CS) to it. */
+#define STM32N6_SYSCFG_BASE         0x56008000UL
+#define STM32N6_SYSCFG_VDDCCCR      (STM32N6_SYSCFG_BASE + 0x64U)
+#define STM32N6_SYSCFG_VDDCCCR_EN   (1UL << 8)
+#define STM32N6_SYSCFG_VDDCCCR_CS   (1UL << 9)
+#define STM32N6_SYSCFG_VDDCCCR_ST   0x287UL
+
+/* VDDIO range select (DS14791 Table 18 note 1, named in eth_udp_plan.md):
+ * set only when that rail is 1.8 V, clear for 3.3 V.  Distinct from the
+ * VDDIO2 / VDDIO3 range bits above; confirm which pad banks VDDIO covers in
+ * DS14791 before relying on it for the ETH1 pins. */
+#define STM32N6_PWR_SVMCR3_VDDIOVRSEL (1UL << 24)
+
 #endif /* TIKU_STM32N6_REGS_H_ */

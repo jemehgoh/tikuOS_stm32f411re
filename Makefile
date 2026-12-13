@@ -205,7 +205,8 @@ BOARD_CAPS_nrf54lm20_dk        :=
 BOARD_CAPS_nucleo_n657x0q      :=
 # STM32N6570-DK: HSPI is the APS256XX hex-SPI PSRAM (32 MB) on XSPI1, XSPIM
 # port 1, which TIKU_DRV_HSPI_ENABLE requires.  The Nucleo has no such part.
-BOARD_CAPS_stm32n6570_dk       := HSPI
+# ETH is the RGMII PHY on ETH1 (RJ45 CN16), which TIKU_DRV_ETH_ENABLE requires.
+BOARD_CAPS_stm32n6570_dk       := HSPI ETH
 # EK-RA8P1: USBHS is the USB high-speed connector (J7), which
 # TIKU_DRV_USBHS_ENABLE requires.  The board's other parts (Ethernet PHY, OSPI
 # NOR, microSD slot, camera and display connectors) are not declared as caps,
@@ -476,6 +477,17 @@ $(error TIKU_DRV_PSRAM_ENABLE=1 requires a board with PSRAM fitted \
 Apollo510 EVBs, reached over MSPI0; without it the tier has no backing store. \
 Build with BOARD=apollo510_evb or BOARD=apollo510b_evb, or drop \
 TIKU_DRV_PSRAM_ENABLE.)
+endif
+endif
+
+# The STM32N6570-DK Ethernet driver (ETH1, RGMII) is opt-in.
+TIKU_DRV_ETH_ENABLE ?= 0
+ifeq ($(TIKU_DRV_ETH_ENABLE),1)
+ifeq ($(call board_has,ETH),)
+$(error TIKU_DRV_ETH_ENABLE=1 requires a board with the RGMII Ethernet PHY \
+(currently BOARD=$(BOARD), MCU=$(MCU)). Only the STM32N6570-DK carries it; \
+the NUCLEO-N657X0-Q does not. Build with BOARD=stm32n6570_dk, or drop \
+TIKU_DRV_ETH_ENABLE.)
 endif
 endif
 
@@ -2158,6 +2170,36 @@ SRCS += arch/stm32n6/tiku_ospi_arch.c
 ifeq ($(TIKU_DRV_HSPI_ENABLE),1)
 SRCS   += arch/stm32n6/tiku_hspi_arch.c
 CFLAGS += -DTIKU_DRV_HSPI_ENABLE=1
+endif
+# ETH1 RGMII Ethernet, STM32N6570-DK only (the ETH cap gate above).
+ifeq ($(TIKU_DRV_ETH_ENABLE),1)
+SRCS   += arch/stm32n6/tiku_eth_arch.c
+CFLAGS += -DTIKU_DRV_ETH_ENABLE=1
+endif
+# TIKU_KITS_NET_ETH_ENABLE=1 puts the IPv4, ICMP and UDP layers over the
+# Ethernet link (tikukits/net/eth).  It does not turn on the whole net kit:
+# only those modules, the SLIP link IPv4 refers to, and the Ethernet link are
+# compiled.  Whole 1500-byte packets share one buffer, so the MTU is raised
+# unless the build sets it, and TCP stays out.
+TIKU_KITS_NET_ETH_ENABLE ?= 0
+ifeq ($(TIKU_KITS_NET_ETH_ENABLE),1)
+ifneq ($(TIKU_DRV_ETH_ENABLE),1)
+$(error TIKU_KITS_NET_ETH_ENABLE=1 needs TIKU_DRV_ETH_ENABLE=1)
+endif
+SRCS   += tikukits/net/ipv4/tiku_kits_net_ipv4.c
+SRCS   += tikukits/net/ipv4/tiku_kits_net_icmp.c
+SRCS   += tikukits/net/ipv4/tiku_kits_net_udp.c
+SRCS   += $(wildcard tikukits/net/slip/*.c)
+SRCS   += tikukits/net/eth/tiku_kits_net_eth.c
+SRCS   += tikukits/net/chunk/tiku_kits_net_chunk.c
+CFLAGS += -DTIKU_KITS_NET_ETH_ENABLE=1 -DTIKU_KITS_NET_TCP_ENABLE=0
+ifeq ($(origin TIKU_KITS_NET_MTU),undefined)
+CFLAGS += -DTIKU_KITS_NET_MTU=1500
+endif
+ifdef IP
+comma := ,
+CFLAGS += -DTIKU_KITS_NET_IP_ADDR="{$(subst .,$(comma),$(IP))}"
+endif
 endif
 SRCS += arch/stm32n6/tiku_sram_arch.c
 ifeq ($(TIKU_NPU_ENABLE),1)
