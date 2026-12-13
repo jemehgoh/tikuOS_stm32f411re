@@ -28,6 +28,8 @@
 #define TIKU_MPU_REGION_HSPI_NPU    2U  /**< NPU working-RAM slot at the top
                                              of the PSRAM (TIKU_NPU_EXEC_PSRAM),
                                              data only, execute-never */
+#define TIKU_MPU_REGION_ETH         3U  /**< ETH1 DMA descriptors and buffers in
+                                             AXISRAM1, non-cacheable */
 
 /* Memory attributes, as MAIR0 indices.  MAIR0 is a fixed table written by
  * tiku_stm32n6_mpu_region_set(). */
