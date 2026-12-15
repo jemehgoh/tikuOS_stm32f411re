@@ -83,6 +83,14 @@ void tiku_stm32n6_gpio_set_speed(uint8_t port, uint8_t pin, uint8_t speed) {
     gpio_field2(STM32N6_GPIO_OSPEEDR(port), pin, (uint32_t)(speed & 3U));
 }
 
+void tiku_stm32n6_gpio_set_pull(uint8_t port, uint8_t pin, uint8_t pull) {
+    if (!gpio_valid(port, pin) || pull > 2U) {
+        return;
+    }
+    tiku_stm32n6_gpio_clock_enable(port);
+    gpio_field2(STM32N6_GPIO_PUPDR(port), pin, (uint32_t)pull);
+}
+
 void tiku_stm32n6_gpio_set(uint8_t port, uint8_t pin, uint8_t value) {
     if (!gpio_valid(port, pin)) {
         return;

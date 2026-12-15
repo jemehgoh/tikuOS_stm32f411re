@@ -58,6 +58,19 @@ void tiku_stm32n6_gpio_init_alt(uint8_t port, uint8_t pin, uint8_t af);
 void tiku_stm32n6_gpio_set_speed(uint8_t port, uint8_t pin, uint8_t speed);
 
 /**
+ * @brief Set a pin's pull resistor (PUPDR), leaving its mode alone.
+ *
+ * The EXTI backend does not touch PUPDR, so an input that must idle at a known
+ * level sets it here before arming the line. An invalid port, pin or pull is
+ * ignored.
+ *
+ * @param port  Port index, A=0 .. Q=16
+ * @param pin   Pin number within the port, 0..15
+ * @param pull  0 none, 1 pull-up, 2 pull-down
+ */
+void tiku_stm32n6_gpio_set_pull(uint8_t port, uint8_t pin, uint8_t pull);
+
+/**
  * @brief Set or clear an output pin through BSRR.
  *
  * @param port   Port index, A=0 .. Q=16
