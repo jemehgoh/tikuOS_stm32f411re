@@ -154,6 +154,18 @@
     TIKU_BOARD_CAMERA_RESET_ASSERT(); \
 } while (0)
 
+/* Pipeline bench (edge_bench_plan.md): AD2 trigger in, stage markers out.
+ * All three are 3.3 V digital pins on the ARDUINO CN12 header: PE7 = D8
+ * (pin 1), PE14 = D9 (pin 2), PA3 = D10 (pin 3). Checked against UM3300 text
+ * and the verified pin tables in code; the pull-up/series resistors on these
+ * nets are not checked (no schematic in the repo). */
+#define TIKU_BOARD_BENCH_TRIG_PORT  STM32N6_GPIO_PORT_E
+#define TIKU_BOARD_BENCH_TRIG_PIN   7U
+#define TIKU_BOARD_BENCH_P1_PORT    STM32N6_GPIO_PORT_E
+#define TIKU_BOARD_BENCH_P1_PIN     14U
+#define TIKU_BOARD_BENCH_P2_PORT    STM32N6_GPIO_PORT_A
+#define TIKU_BOARD_BENCH_P2_PIN     3U
+
 /* External PSRAM: AP Memory APS256XX, 32 MB, x16 DDR on XSPIM port 1 (XSPI1),
  * memory-mapped at 0x90000000 by tiku_hspi_arch.  Pins per ST's DK BSP: NCS1
  * PO0, DQS0 PO2, DQS1 PO3, CLK PO4, D0..D15 PP0..PP15, all AF9 (XSPIM_P1).
